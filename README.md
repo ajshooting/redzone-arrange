@@ -1,0 +1,67 @@
+# redzone-arrange
+
+「RED ZONE」系アレンジ（音MAD・東方アレンジ等の「〇〇 ZONE」シリーズ）の音声ファイル（`.mp3` / `.wav`）を入力とし、候補 MIDI（`ZONES_midi/*.mid`・52 曲）の中から**元のアレンジ曲を機械学習なしの信号処理アルゴリズムで特定・ランキングする**プロジェクトです。
+
+---
+
+## 主な特徴
+- **ゼロショットで新曲対応**: 新しいアレンジ MIDI を `ZONES_midi/` に追加するだけで再学習なしに判定可能。
+- **共通伴奏グループを高精度に識別**: MIDI の 4 トラック（メロディ / コード / アルペジオ / ベース）を自動分類し、伴奏が他曲と完全一致する RED ZONE 派生曲群でも Track 0 メロディ＋局所コントラストで分離。
+- **全 12 半音・広域テンポ・長尺 MAD 対応**: 共有 1D-FFT による全 12 半音同時アラインメント、ピーク窓超過集約、Stage 2 マルチシフト 2 系統 DTW を組み合わせ、CPU のみで **1 曲約 2.3〜3.6 秒** で推定。
+- **部分解析 & メドレータイムライン解析**: `--start` / `--end` による切り抜き判定や、`--timeline` による長尺合作の区間別推定に対応。
+
+---
+
+## 精度サマリ（実音声 47 曲・22 アレンジ × 候補 MIDI 52 曲）
+
+| 指標 | 旧ベスト (旧融合 / 7曲) | 現行 Improved v3 (7曲) | 現行 Improved v3 (拡充 47曲・22アレンジ) |
+|---|---:|---:|---:|
+| **Top-1** | 0.429 (3/7) | **0.857** (6/7 ※実質 7/7) | **0.830** (39/47) / **実質 0.894 (42/47)** |
+| **Top-3** | 0.714 (5/7) | **0.857** (6/7 ※実質 7/7) | **0.894** (42/47) / **実質 0.957 (45/47)** |
+| **MRR** | 0.575 | **0.881** | **0.874** / **実質 0.926** |
+
+※ 「実質」は `Mermaid ...` タイトルの 3 曲（いずれも `MAR-MAID.mid` を `shift=+0` で 1 位的中）を実際の原曲 `MAR-MAID.mid` 正解として集計した値です。22 アレンジ中 **19 アレンジで Top-1 100%** を達成しています。
+
+---
+
+## クイックスタート
+
+依存ライブラリ: `librosa`, `pretty_midi`, `numpy`, `scipy`（ローカル `.venv` 環境で実行）
+
+```bash
+# 1. 通常の 2 段階推定（zone_sounds2/*.mp3 を自動検出して精度集計）
+.venv/bin/python match_improved.py --eval
+
+# 2. 超軽量モード（Stage 1 共有 FFT + 区間投票のみ、DTW スキップ）
+.venv/bin/python match_improved.py --no-dtw --eval
+
+# 3. 特定の音声ファイルを指定して上位 5 件を表示
+.venv/bin/python match_improved.py --audio-glob "zone_sounds2/YOUKAIZONE*.mp3" --top-n 5
+
+# 4. 音声の一部分（例: 12秒〜24秒）だけ切り出して判定
+.venv/bin/python match_improved.py --audio-glob "path/to/audio.mp3" --start 12.0 --end 24.0
+
+# 5. 長尺動画・合作メドレーの区間別タイムライン解析
+.venv/bin/python match_improved.py --audio-glob "path/to/medley.mp3" --timeline --window-sec 6.0 --hop-sec 3.0
+
+# 6. 任意: MIDI 特徴量キャッシュを使う（未指定時はディスク書き込みなし）
+.venv/bin/python match_improved.py --eval --cache-path .midi_cache.npz
+
+# 7. 軽量ユニットテスト実行（17件・約0.5秒・重い音声処理なし）
+.venv/bin/python -B -m unittest discover -s tests -v
+```
+
+---
+
+## ドキュメント
+
+- [docs/IMPROVEMENT_DESIGN.md](docs/IMPROVEMENT_DESIGN.md) — 設計方針、MIDI 構造解析の知見、処理パイプライン図、7 曲・47 曲ベンチマーク推移、失敗原因分析、今後の展望
+- [docs/ARCHITECTURE_AND_CHANGES.md](docs/ARCHITECTURE_AND_CHANGES.md) — パッケージ構成、リファクタリング＆全バグ修正履歴、テスト方針
+- [docs/EXPERIMENT_REPORT_2026-04-21.md](docs/EXPERIMENT_REPORT_2026-04-21.md) — 初期実験（MY-BEST / V1〜V3 / 旧融合）の記録
+
+---
+
+## データ配置（Git 除外対象）
+- `ZONES_midi/*.mid`: 候補 MIDI 群（52 曲）
+- `zone_sounds2/*.mp3`: 検証・クエリ用音声群
+- `.env`: 任意（YouTube Data API 等を利用する場合の `YT_API_KEY` 配置用、`.gitignore` 除外済み）

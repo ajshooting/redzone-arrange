@@ -23,7 +23,7 @@
 
 ## 4. 比較対象アルゴリズム
 
-### 4.1 MY-BEST 系 ([MY-BEST.py](MY-BEST.py))
+### 4.1 MY-BEST 系 ([MY-BEST.py](../MY-BEST.py))
 - 音声:
   - HPSS 後に CQT クロマ
   - フレームごとに Top-K ピッチのみ残す (`TOP_K_PITCHES=3`)
@@ -35,7 +35,7 @@
   - 半音シフト `[-3..3]`
   - subseq DTW (cosine + step 制約)
 
-### 4.2 V3 系 ([zone_match_tune_v3.py](zone_match_tune_v3.py))
+### 4.2 V3 系 ([zone_match_tune_v3.py](../zone_match_tune_v3.py))
 - 音声特徴:
   - all-chroma (CENS)
   - melody-chroma (高域寄り CQT)
@@ -46,14 +46,14 @@
   - シフト + テンポ率の総当たりで相関類似
   - 必要時のみ DTW 再ランキング
 
-### 4.3 融合 ([compare_and_fuse.py](compare_and_fuse.py), [MY-BEST-FUSION.py](MY-BEST-FUSION.py))
+### 4.3 融合 ([compare_and_fuse.py](../compare_and_fuse.py), [MY-BEST-FUSION.py](../MY-BEST-FUSION.py))
 - MY-BEST スコアと V3 スコアを正規化して線形融合
 - V3 上位 K 以外に軽いペナルティ
 - 自動探索で最適融合パラメータを選択
 
 ## 5. 実験履歴と結果
 
-### 5.1 初期再構成とベースライン探索 ([zone_match_tune.py](zone_match_tune.py))
+### 5.1 初期再構成とベースライン探索 ([zone_match_tune.py](../zone_match_tune.py))
 - 設定群: `baseline_cens`, `cens_prefilter`, `cqt_only`, `hybrid` など
 - 結果傾向:
   - synthetic query ではそこそこ当たる
@@ -61,14 +61,14 @@
 - 知見:
   - クロマ + DTW 単独では、実音MADのノイズ/編集差に弱い
 
-### 5.2 メロディ輪郭導入 ([zone_match_tune_v2.py](zone_match_tune_v2.py))
+### 5.2 メロディ輪郭導入 ([zone_match_tune_v2.py](../zone_match_tune_v2.py))
 - pyin 輪郭 + クロマ融合を試行
 - 結果:
   - 既知ラベル Top-1 は改善せず
 - 知見:
   - 本データでは輪郭抽出が不安定で、むしろ誤誘導になりやすい
 
-### 5.3 相関ベース V3 ([zone_match_tune_v3.py](zone_match_tune_v3.py))
+### 5.3 相関ベース V3 ([zone_match_tune_v3.py](../zone_match_tune_v3.py))
 - 2段階のうち、相関主導の構成が最良
 - 代表結果 (zone_sounds):
   - real_top1 = 0.333
@@ -78,7 +78,7 @@
   - 全件 DTWより、相関ベースの探索が実音声では安定
   - onset を混ぜすぎると誤誘導が増える
 
-### 5.4 ハイパーパラメータ探索 ([tune_grid_v3.py](tune_grid_v3.py))
+### 5.4 ハイパーパラメータ探索 ([tune_grid_v3.py](../tune_grid_v3.py))
 - シフト範囲、テンポ率、特徴重みを探索
 - 有効だった傾向:
   - `w_all=0.8, w_mel=0.2, w_on=0.0`
@@ -98,14 +98,14 @@
   - `topk_from_v3=8`
   - `outside_penalty=0.05`
 
-### 5.6 追加検証: 軽量順位融合 (RRF) ([fusion_search_advanced.py](fusion_search_advanced.py))
+### 5.6 追加検証: 軽量順位融合 (RRF) ([fusion_search_advanced.py](../fusion_search_advanced.py))
 - RRF + 交差上位ボーナスを探索
 - 結果:
   - top1=0.429, top3=0.714 (同等)
 - 知見:
   - 現行融合は、少なくともこのデータでは RRF と同等性能
 
-### 5.7 追加検証: 動的ゲート融合 ([fusion_dynamic_gate.py](fusion_dynamic_gate.py))
+### 5.7 追加検証: 動的ゲート融合 ([fusion_dynamic_gate.py](../fusion_dynamic_gate.py))
 - 1位-2位マージンで、クエリごとに v3 と MY-BEST の重みを切り替える方式を探索
 - 結果:
   - top1=0.429, top3=0.571
@@ -114,7 +114,7 @@
   - 現状データでは固定融合 (`alpha_v3=0.20`) の方が安定
 
 ## 6. MY-BEST コメントから得た重要知見
-([MY-BEST.py](MY-BEST.py) のコメントを反映)
+([MY-BEST.py](../MY-BEST.py) のコメントを反映)
 
 1. Top-K ピッチは K=3 が有効
 - K を 4 以上にすると精度低下傾向
