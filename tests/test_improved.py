@@ -32,6 +32,7 @@ from redzone_arrange.improved import (
     joint_corr_score,
     rank_query_improved,
     robust_zscore,
+    window_vote_and_peak_scores,
     window_vote_scores,
 )
 
@@ -186,8 +187,9 @@ class TestImprovedMatcher(unittest.TestCase):
             self.assertEqual(ranked[0][2], true_shift)
             # Only 3 shortlisted candidates (not all 6!) were sent to Stage 2 DTW
             self.assertEqual(len(diag["dtw_raw"]), 3)
-            # At most 3 candidates * 5 multi-peak shifts = 15 DTW calls (vs 6 * 12 = 72 brute-force)
-            self.assertLessEqual(mock_dtw.call_count, 15)
+            self.assertEqual(len(diag["dtw_contrast_raw"]), 3)
+            # At most 3 candidates * 5 shifts * 2 DTW cues (weighted + contrast) = 30 calls
+            self.assertLessEqual(mock_dtw.call_count, 30)
 
     def test_robust_zscore_resists_single_outlier_and_preserves_good_tail(self) -> None:
         # 5 normal candidates + 1 extreme outlier
@@ -268,6 +270,30 @@ class TestImprovedMatcher(unittest.TestCase):
         self.assertEqual(segs[0].shift, 2)
         self.assertEqual(names[-1], "SONG_4.mid")
         self.assertEqual(segs[-1].shift, -3)
+
+    def test_peak_window_pooling_rescues_single_short_chorus_in_long_noisy_clip(self) -> None:
+        rng = np.random.default_rng(555)
+        n_midi = 60
+        shared_backing = normalize_framewise(rng.random((12, n_midi)))
+        midi_feats = {
+            f"SONG_{i}.mid": _make_synthetic_song(rng, shared_backing, n_midi, melody_seed=400 + i)
+            for i in range(6)
+        }
+        # Long 260-frame clip (~13s at 20 fps) that is mostly noise EXCEPT frames 80..120 (SONG_2 shifted -4)
+        a_all = normalize_framewise(rng.random((12, 260)))
+        a_mel = normalize_framewise(rng.random((12, 260)))
+        target = midi_feats["SONG_2.mid"]
+        a_all[:, 80:120] = np.roll(target.weighted_corr[:, :40], -4, axis=0)
+        a_mel[:, 80:120] = np.roll(target.melody_corr[:, :40], -4, axis=0)
+        af = AudioImprovedFeatures(
+            all_corr=a_all,
+            melody_corr=a_mel,
+            melody_contrast=local_contrast_chroma(a_mel, win_frames=17),
+            dtw_chroma=a_all,
+        )
+        cfg = ImprovedConfig(window_rates=(1.0,), window_sec=2.0, window_hop_sec=1.5, max_windows=8)
+        _, peak_z = window_vote_and_peak_scores(af, midi_feats, cfg, pooled_fps=20.0)
+        self.assertEqual(max(peak_z.items(), key=lambda x: x[1])[0], "SONG_2.mid")
 
     def test_real_midi_shared_backing_separation(self) -> None:
         """Pure MIDI check (no audio): verify improved features separate ILLUSION vs LUNATE."""

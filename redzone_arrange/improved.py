@@ -84,10 +84,12 @@ class ImprovedConfig:
     stage2_topk: int = 14
     stage2_shift_radius: int = 1
     # Stage 3: robust Z-score fusion weights (lower score = better match)
-    fuse_w_joint: float = 0.30
-    fuse_w_mel_con: float = 0.20
-    fuse_w_window: float = 0.20
-    fuse_w_dtw: float = 0.30
+    fuse_w_joint: float = 0.25
+    fuse_w_mel_con: float = 0.15
+    fuse_w_window: float = 0.15
+    fuse_w_peak_window: float = 0.15
+    fuse_w_dtw: float = 0.18
+    fuse_w_dtw_contrast: float = 0.12
     outside_stage2_penalty: float = 1.5
 
 
@@ -369,13 +371,19 @@ def slice_audio_windows(
     ]
 
 
-def window_vote_scores(
+def window_vote_and_peak_scores(
     audio_feat: AudioImprovedFeatures,
     midi_feats: Dict[str, MidiImprovedFeatures],
     cfg: ImprovedConfig,
     pooled_fps: float = FPS / POOL,
-) -> Dict[str, float]:
-    """Rank candidates per audio window with confidence-weighted RRF voting (higher=better)."""
+) -> Tuple[Dict[str, float], Dict[str, float]]:
+    """Compute both confidence-weighted RRF votes and peak single-window Z-scores.
+
+    - ``votes`` (higher=better): rewards sustained agreement across windows.
+    - ``peak_z`` (higher=better): candidate's maximum within-window standardized
+      standout score across all windows, rescuing long clips where the ZONE
+      chorus only occupies 1-2 windows (e.g. 6s out of a 28s railway MAD).
+    """
     windows = slice_audio_windows(
         audio_feat,
         window_sec=cfg.window_sec,
@@ -384,8 +392,9 @@ def window_vote_scores(
         pooled_fps=pooled_fps,
     )
     votes: Dict[str, float] = {name: 0.0 for name in midi_feats.keys()}
+    peak_excess: Dict[str, float] = {name: 0.0 for name in midi_feats.keys()}
     if not windows or not midi_feats:
-        return votes
+        return votes, peak_excess
 
     total_conf = 0.0
     fallback_votes: Dict[str, float] = {name: 0.0 for name in midi_feats.keys()}
@@ -407,18 +416,36 @@ def window_vote_scores(
 
         sims = np.array([s for _, s in w_scores], dtype=np.float64)
         med_sim = float(np.median(sims))
+
         conf = max(float(w_scores[0][1]) - med_sim, 0.0) ** 2
         total_conf += conf
 
-        for rank_idx, (name, _) in enumerate(w_scores, start=1):
+        for rank_idx, (name, sim) in enumerate(w_scores, start=1):
             rrf = 1.0 / (cfg.window_rrf_k + rank_idx) + (0.02 if rank_idx <= 3 else 0.0)
             votes[name] += conf * rrf
             fallback_votes[name] += rrf
 
+            # Raw excess over window median (not divided by tiny noise MAD) avoids
+            # inflating flat non-ZONE noise windows while preserving true chorus spikes.
+            excess = max(float(sim) - med_sim, 0.0)
+            if excess > peak_excess[name]:
+                peak_excess[name] = excess
+
     if total_conf > 1e-12:
-        return {name: v / total_conf for name, v in votes.items()}
+        return {name: v / total_conf for name, v in votes.items()}, peak_excess
     inv_n = 1.0 / len(windows)
-    return {name: v * inv_n for name, v in fallback_votes.items()}
+    return {name: v * inv_n for name, v in fallback_votes.items()}, peak_excess
+
+
+def window_vote_scores(
+    audio_feat: AudioImprovedFeatures,
+    midi_feats: Dict[str, MidiImprovedFeatures],
+    cfg: ImprovedConfig,
+    pooled_fps: float = FPS / POOL,
+) -> Dict[str, float]:
+    """Rank candidates per audio window with confidence-weighted RRF voting (higher=better)."""
+    votes, _ = window_vote_and_peak_scores(audio_feat, midi_feats, cfg, pooled_fps=pooled_fps)
+    return votes
 
 
 def robust_zscore(
@@ -506,12 +533,15 @@ def rank_query_improved(
         joint_raw[name] = res.joint_score
         mel_con_raw[name] = res.mel_con_score
 
-    # --- Stage 1b: Confidence-weighted multi-window audio voting ---
-    win_raw = (
-        window_vote_scores(audio_feat, midi_feats, cfg, pooled_fps=pooled_fps)
-        if cfg.fuse_w_window > 0.0
-        else {name: 0.0 for name in midi_feats.keys()}
-    )
+    # --- Stage 1b: Confidence-weighted multi-window voting + peak-window Z-pooling ---
+    need_win = (cfg.fuse_w_window > 0.0) or (cfg.fuse_w_peak_window > 0.0)
+    if need_win:
+        win_raw, peak_win_raw = window_vote_and_peak_scores(
+            audio_feat, midi_feats, cfg, pooled_fps=pooled_fps
+        )
+    else:
+        win_raw = {name: 0.0 for name in midi_feats.keys()}
+        peak_win_raw = {name: 0.0 for name in midi_feats.keys()}
 
     z_joint = robust_zscore(joint_raw, higher_is_better=True)
     z_mc = robust_zscore(mel_con_raw, higher_is_better=True)
@@ -520,42 +550,67 @@ def rank_query_improved(
         if cfg.fuse_w_window > 0.0
         else {n: 0.0 for n in midi_feats}
     )
+    z_peak = (
+        robust_zscore(peak_win_raw, higher_is_better=True)
+        if cfg.fuse_w_peak_window > 0.0
+        else {n: 0.0 for n in midi_feats}
+    )
 
-    # Pre-rank for Stage 2 shortlisting (combines joint, melody+contrast, and window vote)
-    s1_denom = max(cfg.fuse_w_joint + cfg.fuse_w_mel_con + cfg.fuse_w_window, 1e-8)
+    # Pre-rank for Stage 2 shortlisting (combines global, melody+contrast, window vote, and peak window)
+    s1_denom = max(
+        cfg.fuse_w_joint + cfg.fuse_w_mel_con + cfg.fuse_w_window + cfg.fuse_w_peak_window,
+        1e-8,
+    )
     s1_combined = {
         name: (
             cfg.fuse_w_joint * z_joint[name]
             + cfg.fuse_w_mel_con * z_mc[name]
             + cfg.fuse_w_window * z_win[name]
+            + cfg.fuse_w_peak_window * z_peak[name]
         )
         / s1_denom
         for name in midi_feats.keys()
     }
     shortlist = sorted(s1_combined.keys(), key=lambda n: s1_combined[n])[: max(cfg.stage2_topk, 0)]
 
-    # --- Stage 2: Targeted Multi-Shift Track-Weighted DTW reranking on top-K only ---
+    # --- Stage 2: Targeted Multi-Shift Track-Weighted DTW + Local-Contrast DTW on top-K only ---
     dtw_raw: Dict[str, float] = {}
+    dtw_con_raw: Dict[str, float] = {}
     dtw_shifts: Dict[str, int] = {}
     allowed_shifts = set(cfg.shifts)
+    need_dtw = (cfg.fuse_w_dtw > 0.0 or cfg.fuse_w_dtw_contrast > 0.0) and bool(shortlist)
 
-    if cfg.fuse_w_dtw > 0.0 and shortlist:
+    if need_dtw:
         for name in shortlist:
             res = stage1_details[name]
             local_shifts = _collect_stage2_shifts(res, cfg.stage2_shift_radius, allowed_shifts)
 
             best_dtw = float("inf")
+            best_con_dtw = float("inf")
             best_sh = res.joint_shift
-            m_dtw = midi_feats[name].weighted_dtw
+            m_feat = midi_feats[name]
+
             for sh in local_shifts:
-                sc = subseq_dtw_score(audio_feat.dtw_chroma, m_dtw, sh)
-                if sc < best_dtw:
-                    best_dtw = sc
-                    best_sh = sh
-            dtw_raw[name] = best_dtw
+                if cfg.fuse_w_dtw > 0.0:
+                    sc = subseq_dtw_score(audio_feat.dtw_chroma, m_feat.weighted_dtw, sh)
+                    if sc < best_dtw:
+                        best_dtw = sc
+                        best_sh = sh
+                if cfg.fuse_w_dtw_contrast > 0.0:
+                    sc_c = subseq_dtw_score(audio_feat.melody_contrast, m_feat.melody_contrast, sh)
+                    if sc_c < best_con_dtw:
+                        best_con_dtw = sc_c
+                        if cfg.fuse_w_dtw <= 0.0:
+                            best_sh = sh
+
+            if cfg.fuse_w_dtw > 0.0:
+                dtw_raw[name] = best_dtw
+            if cfg.fuse_w_dtw_contrast > 0.0:
+                dtw_con_raw[name] = best_con_dtw
             dtw_shifts[name] = best_sh
 
     z_dtw = robust_zscore(dtw_raw, higher_is_better=False) if dtw_raw else {}
+    z_dtw_con = robust_zscore(dtw_con_raw, higher_is_better=False) if dtw_con_raw else {}
 
     # --- Stage 3: Robust Z-score fusion ---
     final_rows: RankedList = []
@@ -565,12 +620,22 @@ def rank_query_improved(
             cfg.fuse_w_joint * z_joint[name]
             + cfg.fuse_w_mel_con * z_mc[name]
             + cfg.fuse_w_window * z_win[name]
+            + cfg.fuse_w_peak_window * z_peak[name]
         )
-        if name in z_dtw:
-            score = base + cfg.fuse_w_dtw * z_dtw[name]
+        dtw_term = (
+            cfg.fuse_w_dtw * z_dtw[name]
+            if name in z_dtw
+            else cfg.fuse_w_dtw * cfg.outside_stage2_penalty
+        )
+        dtw_con_term = (
+            cfg.fuse_w_dtw_contrast * z_dtw_con[name]
+            if name in z_dtw_con
+            else cfg.fuse_w_dtw_contrast * cfg.outside_stage2_penalty
+        )
+        score = base + dtw_term + dtw_con_term
+        if name in dtw_shifts:
             shift = dtw_shifts[name]
         else:
-            score = base + cfg.fuse_w_dtw * cfg.outside_stage2_penalty
             shift = res.mel_con_shift if z_mc[name] < z_joint[name] else res.joint_shift
         final_rows.append((name, float(score), int(shift)))
 
@@ -579,7 +644,9 @@ def rank_query_improved(
         "joint_raw": joint_raw,
         "mel_con_raw": mel_con_raw,
         "window_raw": win_raw,
+        "peak_window_raw": peak_win_raw,
         "dtw_raw": dtw_raw,
+        "dtw_contrast_raw": dtw_con_raw,
     }
     return final_rows, diagnostics
 

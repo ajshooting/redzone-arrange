@@ -118,7 +118,8 @@ def main() -> None:
 
     cfg = ImprovedConfig(
         stage2_topk=0 if args.no_dtw else args.stage2_topk,
-        fuse_w_dtw=0.0 if args.no_dtw else 0.30,
+        fuse_w_dtw=0.0 if args.no_dtw else 0.18,
+        fuse_w_dtw_contrast=0.0 if args.no_dtw else 0.12,
     )
 
     print(f"MIDI candidates: {len(midi_feats)} (loaded in {t_midi:.2f}s)")
