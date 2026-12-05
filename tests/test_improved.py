@@ -1,0 +1,240 @@
+"""Lightweight unit tests for the improved multi-track two-stage matcher.
+
+Runs strictly on small synthetic arrays and tiny MIDI metadata (no audio decoding
+or heavy full-dataset benchmarks).
+"""
+
+from __future__ import annotations
+
+import os
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+import pretty_midi
+
+from redzone_arrange.features import (
+    AudioImprovedFeatures,
+    MidiImprovedFeatures,
+    build_track_weighted_chroma,
+    classify_midi_tracks,
+    extract_midi_improved,
+    extract_midi_mybest,
+    local_contrast_chroma,
+    normalize_framewise,
+)
+from redzone_arrange.improved import (
+    ImprovedConfig,
+    corr_curves_2d_all_shifts,
+    joint_corr_score,
+    rank_query_improved,
+    robust_zscore,
+    window_vote_scores,
+)
+
+
+def _make_synthetic_song(
+    rng: np.random.Generator,
+    shared_backing: np.ndarray,
+    n_frames: int,
+    melody_seed: int,
+) -> MidiImprovedFeatures:
+    """Create a synthetic MIDI feature set with identical backing and unique fast melody."""
+    m_rng = np.random.default_rng(melody_seed)
+    mel = np.zeros((12, n_frames), dtype=np.float64)
+    # Rapidly changing monophonic melody notes (change every 3 frames)
+    for t in range(0, n_frames, 3):
+        p = int(m_rng.integers(0, 12))
+        mel[p, t : min(t + 3, n_frames)] = 1.0
+
+    weighted = normalize_framewise(0.45 * mel + 0.55 * shared_backing)
+    mel_norm = normalize_framewise(mel)
+    mel_con = local_contrast_chroma(mel_norm, win_frames=17)
+    return MidiImprovedFeatures(
+        weighted_corr=weighted,
+        melody_corr=mel_norm,
+        melody_contrast=mel_con,
+        weighted_dtw=weighted,
+    )
+
+
+class TestImprovedMatcher(unittest.TestCase):
+    def test_classify_midi_tracks_is_order_independent(self) -> None:
+        """Even if track order is shuffled, roles must still be identified accurately."""
+        pm = pretty_midi.PrettyMIDI(initial_tempo=165.0)
+        # Melody: monophonic mid-high (pitch ~68-74)
+        mel = pretty_midi.Instrument(program=0, name="mel")
+        for i in range(40):
+            mel.notes.append(pretty_midi.Note(100, 68 + (i % 7), i * 0.25, i * 0.25 + 0.22))
+        # Chord: 3-note simultaneous triad (pitch ~57-64)
+        chd = pretty_midi.Instrument(program=0, name="chd")
+        for bar in range(8):
+            t0 = 1.45 + bar * 1.0
+            for p in (57, 60, 64):
+                chd.notes.append(pretty_midi.Note(90, p, t0, t0 + 0.9))
+        # Arpeggio: fast 16th-note high register (pitch ~81-90, high density)
+        arp = pretty_midi.Instrument(program=0, name="arp")
+        for i in range(96):
+            t0 = 1.45 + i * 0.09
+            arp.notes.append(pretty_midi.Note(85, 81 + (i % 9), t0, t0 + 0.07))
+        # Bass: low register (pitch ~33-41)
+        bas = pretty_midi.Instrument(program=0, name="bas")
+        for i in range(48):
+            t0 = 1.45 + i * 0.18
+            bas.notes.append(pretty_midi.Note(100, 33 + (i % 5), t0, t0 + 0.16))
+
+        # Deliberately shuffle order: bass, arpeggio, chord, melody
+        pm.instruments = [bas, arp, chd, mel]
+        roles = classify_midi_tracks(pm)
+        self.assertIs(roles["melody"], mel)
+        self.assertIs(roles["chord"], chd)
+        self.assertIs(roles["arpeggio"], arp)
+        self.assertIs(roles["bass"], bas)
+
+    def test_local_contrast_suppresses_static_eq_and_slow_chords(self) -> None:
+        n_frames = 96
+        # Static vocal formant / drone bias on pitch classes 0 and 7
+        static_bias = np.zeros((12, n_frames))
+        static_bias[0, :] = 0.8
+        static_bias[7, :] = 0.6
+
+        # Fast-changing melody pulse on pitch class 4 at frames 40..44
+        fast_mel = np.zeros((12, n_frames))
+        fast_mel[4, 40:44] = 0.5
+
+        combined = static_bias + fast_mel
+        contrast = local_contrast_chroma(combined, win_frames=25)
+        # At frame 42, the fast melody pitch (4) should dominate over static pitch (0, 7)
+        self.assertEqual(int(np.argmax(contrast[:, 42])), 4)
+
+    def test_disambiguates_identical_backing_with_shift_eq_bias_and_burst_noise(self) -> None:
+        """Simulates RED ZONE family: 6 songs share 100% identical backing, differ only in melody."""
+        rng = np.random.default_rng(2026)
+        n_midi = 80
+        # Slow-changing shared chord+bass backing (changes every 16 frames)
+        shared_backing = np.zeros((12, n_midi), dtype=np.float64)
+        chords = [(0, 4, 7), (5, 9, 0), (7, 11, 2), (9, 0, 4), (2, 5, 9)]
+        for idx, ch in enumerate(chords):
+            st, ed = idx * 16, min((idx + 1) * 16, n_midi)
+            for p in ch:
+                shared_backing[p, st:ed] = 1.0
+        shared_backing = normalize_framewise(shared_backing)
+
+        midi_feats = {
+            f"SONG_{i}.mid": _make_synthetic_song(rng, shared_backing, n_midi, melody_seed=100 + i)
+            for i in range(6)
+        }
+
+        # Build a realistic longer query (140 frames) containing SONG_3 shifted by +2 semitones,
+        # embedded at frame 25..105, mixed with LOUD shared backing (2x), static formant EQ bias,
+        # and a severe 1-quarter localized noise burst (frames 65..85).
+        target = midi_feats["SONG_3.mid"]
+        true_shift = 2
+        audio_all = normalize_framewise(rng.random((12, 140)) * 0.2)
+        audio_mel = normalize_framewise(rng.random((12, 140)) * 0.2)
+
+        static_eq = np.linspace(0.1, 0.5, 12)[:, None]
+        backing_shifted = np.roll(shared_backing, true_shift, axis=0)
+        mel_shifted = np.roll(target.melody_corr, true_shift, axis=0)
+
+        audio_all[:, 25:105] = normalize_framewise(2.0 * backing_shifted + 1.0 * mel_shifted + 0.15 * static_eq)
+        audio_mel[:, 25:105] = normalize_framewise(1.0 * backing_shifted + 1.2 * mel_shifted + 0.4 * static_eq)
+
+        # Inject a 1-quarter MAD SFX / voice burst corrupting frames 65..85
+        burst = rng.random((12, 20))
+        audio_all[:, 65:85] = normalize_framewise(burst)
+        audio_mel[:, 65:85] = normalize_framewise(burst)
+
+        a_feat = AudioImprovedFeatures(
+            all_corr=audio_all,
+            melody_corr=audio_mel,
+            melody_contrast=local_contrast_chroma(audio_mel, win_frames=17),
+            dtw_chroma=audio_all,
+        )
+
+        cfg = ImprovedConfig(
+            rates=(1.0,),
+            window_rates=(1.0,),
+            window_sec=2.0,
+            window_hop_sec=1.0,
+            stage2_topk=3,
+            stage2_shift_radius=1,
+        )
+
+        # Verify Stage 1 joint alignment alone gets SONG_3 #1 with exact shift +2
+        scores = {}
+        shifts = {}
+        for name, mf in midi_feats.items():
+            sc, sh = joint_corr_score(a_feat, mf, cfg)
+            scores[name] = sc
+            shifts[name] = sh
+        best_s1 = max(scores.items(), key=lambda x: x[1])[0]
+        self.assertEqual(best_s1, "SONG_3.mid")
+        self.assertEqual(shifts["SONG_3.mid"], true_shift)
+
+        # Verify window voting ranks SONG_3 #1
+        w_votes = window_vote_scores(a_feat, midi_feats, cfg, pooled_fps=20.0)
+        self.assertEqual(max(w_votes.items(), key=lambda x: x[1])[0], "SONG_3.mid")
+
+        # Verify full two-stage pipeline ranks SONG_3 #1 AND only invokes DTW on top-3 shortlist!
+        with patch("redzone_arrange.improved.subseq_dtw_score", return_value=0.1) as mock_dtw:
+            ranked, diag = rank_query_improved(a_feat, midi_feats, cfg=cfg, pooled_fps=20.0)
+            self.assertEqual(ranked[0][0], "SONG_3.mid")
+            self.assertEqual(ranked[0][2], true_shift)
+            # Only 3 shortlisted candidates (not all 6!) were sent to Stage 2 DTW
+            self.assertEqual(len(diag["dtw_raw"]), 3)
+            # At most 3 candidates * 3 local shifts = 9 DTW calls (vs 6 * 7 = 42 in brute-force)
+            self.assertLessEqual(mock_dtw.call_count, 9)
+
+    def test_robust_zscore_resists_single_outlier(self) -> None:
+        # 5 normal candidates + 1 extreme outlier
+        scores = {"A": 0.10, "B": 0.12, "C": 0.14, "D": 0.15, "E": 0.16, "OUTLIER": 100.0}
+        z = robust_zscore(scores, higher_is_better=False)
+        self.assertLess(z["A"], z["B"])
+        # Outlier is clipped at +3.0 instead of crushing A..E margins
+        self.assertAlmostEqual(z["OUTLIER"], 3.0)
+        self.assertGreater(z["B"] - z["A"], 0.01)
+
+    def test_real_midi_shared_backing_separation(self) -> None:
+        """Pure MIDI check (no audio): verify improved features separate ILLUSION vs LUNATE."""
+        p_ill = "ZONES_midi/ILLUSION ZONE.mid"
+        p_lun = "ZONES_midi/LUNATE ZONE.mid"
+        if not (os.path.isfile(p_ill) and os.path.isfile(p_lun)):
+            self.skipTest("ZONES_midi files not present")
+
+        # Unweighted MY-BEST chromas have very high cross-similarity due to identical backing
+        my_ill = normalize_framewise(extract_midi_mybest(p_ill))
+        my_lun = normalize_framewise(extract_midi_mybest(p_lun))
+        L_my = min(my_ill.shape[1], my_lun.shape[1])
+        unweighted_sim = max(
+            float(np.mean(np.sum(my_ill[:, :L_my] * np.roll(my_lun[:, :L_my], s, axis=0), axis=0)))
+            for s in range(12)
+        )
+
+        # Improved features expose Track-0 melody & local-contrast separation
+        imp_ill = extract_midi_improved(p_ill)
+        imp_lun = extract_midi_improved(p_lun)
+        self.assertIsNotNone(imp_ill)
+        self.assertIsNotNone(imp_lun)
+        assert imp_ill is not None and imp_lun is not None
+
+        L_imp = min(imp_ill.melody_contrast.shape[1], imp_lun.melody_contrast.shape[1])
+        mel_con_sim = max(
+            float(
+                np.mean(
+                    np.sum(
+                        imp_ill.melody_contrast[:, :L_imp]
+                        * np.roll(imp_lun.melody_contrast[:, :L_imp], s, axis=0),
+                        axis=0,
+                    )
+                )
+            )
+            for s in range(12)
+        )
+        # Melody local-contrast similarity between ILLUSION and LUNATE must be substantially lower
+        # than their unweighted full-chroma similarity (where identical chords/arp/bass dominate).
+        self.assertLess(mel_con_sim, unweighted_sim - 0.15)
+
+
+if __name__ == "__main__":
+    unittest.main()

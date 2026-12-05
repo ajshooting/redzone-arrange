@@ -1,8 +1,9 @@
-"""Feature extraction for MY-BEST (Top-K CQT) and V3 (CENS + high-CQT + onset)."""
+"""Feature extraction for MY-BEST (Top-K CQT), V3, and improved multi-track matching."""
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from dataclasses import dataclass
+from typing import Dict, Optional, Tuple
 
 import librosa
 import numpy as np
@@ -10,6 +11,33 @@ import pretty_midi
 from scipy import ndimage
 
 from .config import CHROMA_FS, FPS, HOP_LENGTH, POOL, SR, TOP_K_PITCHES
+
+DEFAULT_TRACK_WEIGHTS: Dict[str, float] = {
+    "melody": 0.45,
+    "chord": 0.25,
+    "arpeggio": 0.15,
+    "bass": 0.15,
+}
+
+
+@dataclass(frozen=True)
+class MidiImprovedFeatures:
+    """Multi-cue MIDI features separating melody from shared backing tracks."""
+
+    weighted_corr: np.ndarray  # (12, T_pool) track-weighted full chroma
+    melody_corr: np.ndarray  # (12, T_pool) pure Track-0 melody chroma
+    melody_contrast: np.ndarray  # (12, T_pool) local-contrast melody chroma
+    weighted_dtw: np.ndarray  # (12, T_full) frame-max normalized track-weighted chroma for DTW
+
+
+@dataclass(frozen=True)
+class AudioImprovedFeatures:
+    """Multi-cue audio features aligned with MidiImprovedFeatures."""
+
+    all_corr: np.ndarray  # (12, T_pool) harmonic CENS chroma
+    melody_corr: np.ndarray  # (12, T_pool) melody-register (G3..C6) CQT chroma
+    melody_contrast: np.ndarray  # (12, T_pool) local-contrast (chord-suppressed) melody chroma
+    dtw_chroma: np.ndarray  # (12, T_full) Top-K masked CQT chroma for DTW reranking
 
 
 def frame_max_normalize(chroma: np.ndarray) -> np.ndarray:
@@ -39,6 +67,23 @@ def filter_top_k_chroma(chroma: np.ndarray, k: int = TOP_K_PITCHES) -> np.ndarra
     top_vals = np.take_along_axis(chroma, top_idx, axis=0)
     np.put_along_axis(out, top_idx, top_vals, axis=0)
     return out
+
+
+def local_contrast_chroma(chroma: np.ndarray, win_frames: int = 33) -> np.ndarray:
+    """Subtract a slow temporal moving average per pitch class and L2-normalize.
+
+    This temporal high-pass filter suppresses:
+      - slow-changing backing chords and sustained bass roots (~1-2 bars), and
+      - static vocal-formant / EQ coloration across the clip,
+    while preserving rapid melody pitch transitions (8th/16th notes).
+    """
+    chroma = np.nan_to_num(chroma, nan=0.0, posinf=0.0, neginf=0.0)
+    if chroma.shape[1] < 4:
+        return normalize_framewise(chroma)
+    size = max(3, min(win_frames, chroma.shape[1]))
+    local_mean = ndimage.uniform_filter1d(chroma, size=size, axis=1, mode="nearest")
+    contrast = np.maximum(chroma - local_mean, 0.0)
+    return normalize_framewise(contrast)
 
 
 def pool_2d(x: np.ndarray, factor: int) -> np.ndarray:
@@ -73,20 +118,81 @@ def trim_start_frame(total_frames: int, beat_times: np.ndarray, fs: float = FPS)
     return 0
 
 
-def select_melody_instrument(pm: pretty_midi.PrettyMIDI) -> Optional[pretty_midi.Instrument]:
-    """Select the highest-register non-drum instrument as melody proxy."""
-    candidates = []
-    for inst in pm.instruments:
-        if inst.is_drum or not inst.notes:
-            continue
-        pitches = np.array([n.pitch for n in inst.notes], dtype=np.float64)
-        candidates.append(
-            (float(np.percentile(pitches, 75)), float(np.median(pitches)), len(inst.notes), inst)
+def classify_midi_tracks(pm: pretty_midi.PrettyMIDI) -> Dict[str, pretty_midi.Instrument]:
+    """Classify non-drum MIDI instruments into musical roles: melody, chord, arpeggio, bass.
+
+    Previously, sorting tracks by 75th-percentile pitch mistakenly selected the
+    high-register 16th-note arpeggio track (MIDI ~80-93) instead of the actual
+    lead melody track (MIDI ~63-76). This classifier distinguishes roles using
+    pitch register, note density (notes/sec), and note-overlap polyphony ratio.
+    """
+    non_drum = [inst for inst in pm.instruments if not inst.is_drum and inst.notes]
+    if not non_drum:
+        return {}
+    if len(non_drum) == 1:
+        return {"melody": non_drum[0]}
+
+    stats = []
+    for idx, inst in enumerate(non_drum):
+        notes = sorted(inst.notes, key=lambda n: n.start)
+        pitches = np.array([n.pitch for n in notes], dtype=np.float64)
+        dur = max(max(n.end for n in notes) - notes[0].start, 1e-3)
+        density = len(notes) / dur
+        overlaps = sum(1 for a, b in zip(notes, notes[1:]) if b.start < a.end - 0.03)
+        poly = overlaps / max(len(notes) - 1, 1)
+        stats.append(
+            {
+                "idx": idx,
+                "inst": inst,
+                "med": float(np.median(pitches)),
+                "density": density,
+                "poly": poly,
+                "n": len(notes),
+            }
         )
-    if not candidates:
-        return None
-    candidates.sort(reverse=True, key=lambda x: (x[0], x[1], x[2]))
-    return candidates[0][3]
+
+    # 1. Bass: lowest median pitch register.
+    bass = min(stats, key=lambda s: s["med"])
+    rem = [s for s in stats if s["idx"] != bass["idx"]]
+    if not rem:
+        return {"melody": bass["inst"]}
+
+    if len(rem) == 1:
+        return {"melody": rem[0]["inst"], "bass": bass["inst"]}
+
+    # 2. Arpeggio: fast monophonic/low-polyphony high-register figure.
+    arp_cands = [s for s in rem if s["density"] >= 7.0 and s["poly"] < 0.35]
+    arp = (
+        max(arp_cands, key=lambda s: (s["med"], s["density"]))
+        if arp_cands
+        else max(rem, key=lambda s: s["med"])
+    )
+    rem = [s for s in rem if s["idx"] != arp["idx"]]
+
+    if len(rem) >= 2:
+        # 3. Chord vs Melody: chords have higher simultaneous note overlap and lower pitch.
+        chord = max(rem, key=lambda s: (s["poly"], -s["med"]))
+        mel_rem = [s for s in rem if s["idx"] != chord["idx"]]
+        melody = max(mel_rem, key=lambda s: (s["med"], s["n"]))
+        return {
+            "melody": melody["inst"],
+            "chord": chord["inst"],
+            "arpeggio": arp["inst"],
+            "bass": bass["inst"],
+        }
+
+    # 3 tracks total (e.g., melody + arpeggio + bass)
+    return {
+        "melody": rem[0]["inst"],
+        "arpeggio": arp["inst"],
+        "bass": bass["inst"],
+    }
+
+
+def select_melody_instrument(pm: pretty_midi.PrettyMIDI) -> Optional[pretty_midi.Instrument]:
+    """Select the lead melody instrument (avoiding high-register arpeggios)."""
+    roles = classify_midi_tracks(pm)
+    return roles.get("melody")
 
 
 # --- MY-BEST feature extractors ---
@@ -179,17 +285,17 @@ def extract_midi_features(
     mel_inst = select_melody_instrument(pm)
     if mel_inst is None:
         return None
-    mel_pm = pretty_midi.PrettyMIDI()
-    mel_pm.instruments.append(mel_inst)
 
-    all_ch = all_pm.get_chroma(fs=fs)
-    mel_ch = mel_pm.get_chroma(fs=fs)
-
-    if all_ch.shape[1] < 8 or mel_ch.shape[1] < 8:
+    end_time = pm.get_end_time()
+    n_frames = int(np.ceil(end_time * fs))
+    if n_frames < 8:
         return None
+    times = np.arange(n_frames, dtype=np.float64) / fs
 
-    min_frames = min(all_ch.shape[1], mel_ch.shape[1])
-    start = trim_start_frame(min_frames, pm.get_beats(), fs=fs)
+    all_ch = all_pm.get_chroma(fs=fs, times=times)
+    mel_ch = mel_inst.get_chroma(fs=fs, times=times)
+
+    start = trim_start_frame(n_frames, pm.get_beats(), fs=fs)
     all_ch = all_ch[:, start:]
     mel_ch = mel_ch[:, start:]
 
@@ -202,7 +308,7 @@ def extract_midi_features(
     if all_ch.shape[1] < 8 or mel_ch.shape[1] < 8:
         return None
 
-    total_frames = int(np.ceil(pm.get_end_time() * fs)) + 1
+    total_frames = n_frames + 1
     if start >= total_frames - 8:
         return None
     onset = extract_midi_onset(pm, total_frames, start, fs=fs, pool=pool)
@@ -228,7 +334,7 @@ def extract_audio_features(
         sr=sr,
         hop_length=hop_length,
         bins_per_octave=36,
-        fmin=librosa.note_to_hz("C4"),
+        fmin=librosa.note_to_hz("G3"),
         n_octaves=3,
     )
 
@@ -243,3 +349,149 @@ def extract_audio_features(
     onset = standardize_1d(onset)
 
     return ch_all, ch_mel, onset
+
+
+# --- Improved multi-track / local-contrast feature extractors ---
+
+
+def build_track_weighted_chroma(
+    role_chromas: Dict[str, np.ndarray],
+    track_weights: Optional[Dict[str, float]] = None,
+) -> np.ndarray:
+    """Combine per-role chromas after individual track normalization.
+
+    Normalizing each track individually prevents polyphonic chords (3-4 notes)
+    and rapid 16th-note arpeggios from drowning out the monophonic melody track.
+    """
+    weights = track_weights or DEFAULT_TRACK_WEIGHTS
+    acc: Optional[np.ndarray] = None
+    total_w = 0.0
+
+    for role, ch in role_chromas.items():
+        w = float(weights.get(role, 0.15))
+        if w <= 0.0:
+            continue
+        # Normalize each track by its active frame energy (L2) so single-note
+        # melody frames match multi-note chord frames in energy before weighting.
+        norm_ch = normalize_framewise(ch)
+        if acc is None:
+            acc = w * norm_ch
+        else:
+            acc = acc + w * norm_ch
+        total_w += w
+
+    if acc is None:
+        raise ValueError("role_chromas must contain at least one positive-weight track")
+    return acc / max(total_w, 1e-8)
+
+
+def extract_midi_improved(
+    midi_path: str,
+    fs: float = FPS,
+    pool: int = POOL,
+    track_weights: Optional[Dict[str, float]] = None,
+    contrast_sec: float = 1.5,
+) -> Optional[MidiImprovedFeatures]:
+    """Extract track-balanced, melody-separated, and local-contrast MIDI features."""
+    try:
+        pm = pretty_midi.PrettyMIDI(midi_path)
+    except Exception:
+        return None
+
+    roles = classify_midi_tracks(pm)
+    if "melody" not in roles:
+        return None
+
+    end_time = pm.get_end_time()
+    n_frames = int(np.ceil(end_time * fs))
+    if n_frames < 16:
+        return None
+    times = np.arange(n_frames, dtype=np.float64) / fs
+
+    role_chromas = {role: inst.get_chroma(fs=fs, times=times) for role, inst in roles.items()}
+    start = trim_start_frame(n_frames, pm.get_beats(), fs=fs)
+    role_chromas = {role: ch[:, start:] for role, ch in role_chromas.items()}
+
+    if role_chromas["melody"].shape[1] < 16:
+        return None
+
+    weighted_full = build_track_weighted_chroma(role_chromas, track_weights=track_weights)
+    melody_full = role_chromas["melody"]
+
+    # Stage 2 DTW chroma (full frame rate, frame-max normalized)
+    weighted_dtw = frame_max_normalize(weighted_full)
+
+    # Stage 1 correlation chromas (smoothed + pooled)
+    w_smooth = ndimage.uniform_filter1d(weighted_full, size=5, axis=1, mode="nearest")
+    m_smooth = ndimage.uniform_filter1d(melody_full, size=5, axis=1, mode="nearest")
+
+    weighted_corr = pool_2d(normalize_framewise(w_smooth), pool)
+    melody_corr = pool_2d(normalize_framewise(m_smooth), pool)
+
+    if weighted_corr.shape[1] < 8 or melody_corr.shape[1] < 8:
+        return None
+
+    pooled_fps = fs / max(pool, 1)
+    contrast_win = max(5, int(round(contrast_sec * pooled_fps)) | 1)
+    melody_contrast = local_contrast_chroma(melody_corr, win_frames=contrast_win)
+
+    return MidiImprovedFeatures(
+        weighted_corr=weighted_corr,
+        melody_corr=melody_corr,
+        melody_contrast=melody_contrast,
+        weighted_dtw=weighted_dtw,
+    )
+
+
+def extract_audio_improved(
+    y: np.ndarray,
+    sr: int = SR,
+    hop_length: int = HOP_LENGTH,
+    pool: int = POOL,
+    top_k: int = TOP_K_PITCHES,
+    contrast_sec: float = 1.5,
+) -> AudioImprovedFeatures:
+    """Extract harmonic CENS, melody-register CQT, local-contrast melody, and DTW chroma.
+
+    Computes HPSS only once for all downstream representations.
+    """
+    y_h, _ = librosa.effects.hpss(y)
+
+    # 1. Full harmonic CENS (robust to timbre/arrangement variations)
+    ch_all = librosa.feature.chroma_cens(y=y_h, sr=sr, hop_length=hop_length)
+
+    # 2. Melody-register CQT (G3..G6, matching Track 0 pitch register 63-76 + harmonics
+    #    while excluding sub-bass Track 3 and attenuating ultra-high arpeggios)
+    y_mel = librosa.effects.preemphasis(y_h)
+    ch_mel_raw = librosa.feature.chroma_cqt(
+        y=y_mel,
+        sr=sr,
+        hop_length=hop_length,
+        bins_per_octave=36,
+        fmin=librosa.note_to_hz("G3"),
+        n_octaves=3,
+    )
+    ch_mel_raw = np.nan_to_num(ch_mel_raw, nan=0.0)
+
+    # 3. MY-BEST style Top-K masked full-band CQT chroma for Stage 2 DTW reranking
+    ch_cqt_full = librosa.feature.chroma_cqt(y=y_h, sr=sr, hop_length=hop_length)
+    ch_cqt_full = np.nan_to_num(ch_cqt_full, nan=0.0)
+    dtw_chroma = frame_max_normalize(filter_top_k_chroma(ch_cqt_full, k=top_k))
+
+    # Smooth & pool Stage 1 correlation chromas
+    ch_all_s = ndimage.uniform_filter1d(ch_all, size=5, axis=1, mode="nearest")
+    ch_mel_s = ndimage.uniform_filter1d(ch_mel_raw, size=5, axis=1, mode="nearest")
+
+    all_corr = pool_2d(normalize_framewise(ch_all_s), pool)
+    melody_corr = pool_2d(normalize_framewise(ch_mel_s), pool)
+
+    pooled_fps = (sr / hop_length) / max(pool, 1)
+    contrast_win = max(5, int(round(contrast_sec * pooled_fps)) | 1)
+    melody_contrast = local_contrast_chroma(melody_corr, win_frames=contrast_win)
+
+    return AudioImprovedFeatures(
+        all_corr=all_corr,
+        melody_corr=melody_corr,
+        melody_contrast=melody_contrast,
+        dtw_chroma=dtw_chroma,
+    )

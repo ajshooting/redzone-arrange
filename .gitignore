@@ -2,6 +2,7 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+*.npz
 
 zone_sounds/*
 zone_sounds2/*
