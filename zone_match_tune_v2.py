@@ -1,4 +1,4 @@
-import glob
+import argparse
 import os
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -8,15 +8,19 @@ import numpy as np
 import pretty_midi
 from scipy import ndimage
 
+from redzone_arrange.config import (
+    DEFAULT_AUDIO_GLOB as AUDIO_GLOB,
+    DEFAULT_MIDI_GLOB as MIDI_GLOB,
+    FPS,
+    HOP_LENGTH,
+    SR,
+    resolve_audio_paths,
+    resolve_midi_paths,
+)
+from redzone_arrange.labels import infer_label
 
-SR = 22050
-HOP_LENGTH = 512
-FPS = SR / HOP_LENGTH
 TEMPORAL_POOL = 3
 PREFILTER_K = 18
-
-AUDIO_GLOB = "zone_sounds/*.mp3"
-MIDI_GLOB = "ZONES_midi/*.mid"
 
 
 @dataclass(frozen=True)
@@ -263,16 +267,7 @@ def minmax_normalize(scores: Dict[str, float]) -> Dict[str, float]:
 
 
 def infer_known_label(audio_name: str, midi_names: Sequence[str]) -> Optional[str]:
-    upper = audio_name.upper()
-    fixed = {
-        "MORIYA": "MORIYA ZONE.mid",
-        "PRISTINE": "PRISTINE ZONE.mid",
-        "YOUKAI": "YOUKAI ZONE.mid",
-    }
-    for token, label in fixed.items():
-        if token in upper and label in midi_names:
-            return label
-    return None
+    return infer_label(audio_name, midi_names)
 
 
 def generate_synthetic_queries(midi_paths: List[str], n_queries: int, seed: int) -> List[Tuple[str, np.ndarray, str]]:
@@ -400,9 +395,9 @@ def evaluate_synth_top1(
     return (hit / total) if total else 0.0
 
 
-def main() -> None:
-    midi_paths = sorted(glob.glob(MIDI_GLOB))
-    audio_paths = sorted(glob.glob(AUDIO_GLOB))
+def main(audio_glob: Optional[str] = None, midi_glob: Optional[str] = MIDI_GLOB) -> None:
+    midi_paths = resolve_midi_paths(midi_glob)
+    audio_paths = resolve_audio_paths(audio_glob)
     if not midi_paths or not audio_paths:
         raise RuntimeError("Input files are missing")
 
@@ -478,4 +473,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="V2 chroma + pyin contour comparison")
+    parser.add_argument("--audio-glob", default=None)
+    parser.add_argument("--midi-glob", default=MIDI_GLOB)
+    args = parser.parse_args()
+    main(audio_glob=args.audio_glob, midi_glob=args.midi_glob)

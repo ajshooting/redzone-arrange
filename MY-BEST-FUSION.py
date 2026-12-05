@@ -1,44 +1,53 @@
-import glob
+import argparse
 import os
-from typing import Dict, List, Tuple
+from typing import Dict, Optional
 
 import librosa
 
-from compare_and_fuse import (
-    AUDIO_GLOB,
-    MIDI_GLOB,
-    FusionParam,
+from redzone_arrange.config import (
+    DEFAULT_MIDI_GLOB,
+    SR,
     build_v3_config,
-    dtw_mybest_score,
-    extract_audio_mybest,
-    extract_midi_mybest,
-    fuse_scores,
+    resolve_audio_paths,
+    resolve_midi_paths,
 )
-from zone_match_tune_v3 import extract_audio_features, extract_midi_features, rank_query
+from redzone_arrange.features import (
+    extract_audio_features,
+    extract_audio_mybest,
+    extract_midi_features,
+    extract_midi_mybest,
+)
+from redzone_arrange.fusion import FusionParam, fuse_scores
+from redzone_arrange.matching import dtw_mybest_score, rank_query
 
 
-def run_fusion(audio_glob: str = AUDIO_GLOB, topn: int = 10) -> None:
-    midi_paths = sorted(glob.glob(MIDI_GLOB))
-    audio_paths = sorted(glob.glob(audio_glob))
+def run_fusion(
+    audio_glob: Optional[str] = None,
+    midi_glob: Optional[str] = DEFAULT_MIDI_GLOB,
+    topn: int = 10,
+    fusion_param: Optional[FusionParam] = None,
+) -> None:
+    midi_paths = resolve_midi_paths(midi_glob)
+    audio_paths = resolve_audio_paths(audio_glob)
 
     if not midi_paths or not audio_paths:
         raise RuntimeError("Missing audio or MIDI files")
 
     midi_v3 = {}
-    for mp in midi_paths:
-        feat = extract_midi_features(mp)
-        if feat is not None:
-            midi_v3[os.path.basename(mp)] = feat
-
     midi_my = {}
     for mp in midi_paths:
+        name = os.path.basename(mp)
+        feat = extract_midi_features(mp)
+        if feat is not None:
+            midi_v3[name] = feat
         ch = extract_midi_mybest(mp)
         if ch is not None:
-            midi_my[os.path.basename(mp)] = ch
+            midi_my[name] = ch
 
     cfg_v3 = build_v3_config()
-    # Chosen from automatic search on zone_sounds2.
-    fusion_param = FusionParam(alpha_v3=0.20, topk_from_v3=8, outside_penalty=0.05)
+    if fusion_param is None:
+        # Chosen from automatic search on zone_sounds2.
+        fusion_param = FusionParam(alpha_v3=0.20, topk_from_v3=8, outside_penalty=0.05)
 
     print(f"Audio files: {len(audio_paths)}")
     print(f"MIDI files: {len(midi_paths)}")
@@ -50,7 +59,7 @@ def run_fusion(audio_glob: str = AUDIO_GLOB, topn: int = 10) -> None:
 
     for ap in audio_paths:
         q_name = os.path.basename(ap)
-        y, _ = librosa.load(ap, sr=22050, mono=True)
+        y, _ = librosa.load(ap, sr=SR, mono=True)
 
         # v3 branch
         ranked_v3 = rank_query(extract_audio_features(y), midi_v3, cfg_v3)
@@ -74,5 +83,27 @@ def run_fusion(audio_glob: str = AUDIO_GLOB, topn: int = 10) -> None:
             print(f" {i:2d}. {name:28s} score={score:.4f} shift={shift:+d}")
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run fixed MY-BEST + V3 fusion matcher")
+    parser.add_argument("--audio-glob", default=None, help="Audio file/dir/glob")
+    parser.add_argument("--midi-glob", default=DEFAULT_MIDI_GLOB, help="MIDI dir/glob")
+    parser.add_argument("--top-n", type=int, default=10, help="Top-N predictions to display")
+    parser.add_argument("--alpha-v3", type=float, default=0.20)
+    parser.add_argument("--topk-from-v3", type=int, default=8)
+    parser.add_argument("--outside-penalty", type=float, default=0.05)
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
-    run_fusion()
+    args = parse_args()
+    param = FusionParam(
+        alpha_v3=args.alpha_v3,
+        topk_from_v3=args.topk_from_v3,
+        outside_penalty=args.outside_penalty,
+    )
+    run_fusion(
+        audio_glob=args.audio_glob,
+        midi_glob=args.midi_glob,
+        topn=args.top_n,
+        fusion_param=param,
+    )

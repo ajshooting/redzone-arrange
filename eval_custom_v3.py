@@ -1,22 +1,37 @@
-import glob
+import argparse
 import os
+from typing import Optional
 
 import librosa
 
-from zone_match_tune_v3 import (
-    AUDIO_GLOB,
-    MIDI_GLOB,
-    Config,
-    build_configs,
-    evaluate,
-    extract_midi_features,
-    generate_synthetic_queries,
+from redzone_arrange.config import (
+    DEFAULT_MIDI_GLOB,
+    SR,
+    build_v3_config,
+    resolve_audio_paths,
+    resolve_midi_paths,
 )
+from redzone_arrange.features import extract_midi_features
+from zone_match_tune_v3 import build_configs, evaluate, generate_synthetic_queries
 
 
-def main() -> None:
-    midi_paths = sorted(glob.glob(MIDI_GLOB))
-    audio_paths = sorted(glob.glob(AUDIO_GLOB))
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Evaluate default vs tuned V3 configs")
+    parser.add_argument("--audio-glob", default=None, help="Audio file/dir/glob")
+    parser.add_argument("--midi-glob", default=DEFAULT_MIDI_GLOB, help="MIDI dir/glob")
+    parser.add_argument("--n-synth", type=int, default=10, help="Number of synthetic queries")
+    return parser.parse_args()
+
+
+def main(
+    audio_glob: Optional[str] = None,
+    midi_glob: Optional[str] = DEFAULT_MIDI_GLOB,
+    n_synth: int = 10,
+) -> None:
+    midi_paths = resolve_midi_paths(midi_glob)
+    audio_paths = resolve_audio_paths(audio_glob)
+    if not midi_paths or not audio_paths:
+        raise RuntimeError("Missing input files")
 
     midi_feat = {}
     for mp in midi_paths:
@@ -26,22 +41,13 @@ def main() -> None:
 
     real_queries = []
     for ap in audio_paths:
-        y, _ = librosa.load(ap, sr=22050, mono=True)
+        y, _ = librosa.load(ap, sr=SR, mono=True)
         real_queries.append((os.path.basename(ap), y))
 
-    synth_queries = generate_synthetic_queries(midi_paths, n_queries=10, seed=20260421)
+    synth_queries = generate_synthetic_queries(midi_paths, n_queries=n_synth, seed=20260421)
 
     cfg_default = build_configs()[0]
-    cfg_custom = Config(
-        name="corr_tuned",
-        w_all=0.8,
-        w_mel=0.2,
-        w_onset=0.0,
-        w_dtw=0.0,
-        dtw_topk=0,
-        rates=(0.96, 1.00, 1.04),
-        shifts=(-3, -2, -1, 0, 1, 2, 3),
-    )
+    cfg_custom = build_v3_config(name="corr_tuned")
 
     for cfg in [cfg_default, cfg_custom]:
         r1, r3, s1, preds = evaluate(cfg, midi_feat, real_queries, synth_queries)
@@ -57,4 +63,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    args = parse_args()
+    main(audio_glob=args.audio_glob, midi_glob=args.midi_glob, n_synth=args.n_synth)

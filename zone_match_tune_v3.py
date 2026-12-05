@@ -1,306 +1,57 @@
-import glob
+import argparse
 import os
-from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import librosa
 import numpy as np
 import pretty_midi
-from scipy import ndimage
-from scipy import signal
 
-
-SR = 22050
-HOP_LENGTH = 512
-FPS = SR / HOP_LENGTH
-POOL = 2
-
-AUDIO_GLOB = "zone_sounds/*.mp3"
-MIDI_GLOB = "ZONES_midi/*.mid"
-
-
-@dataclass(frozen=True)
-class Config:
-    name: str
-    w_all: float
-    w_mel: float
-    w_onset: float
-    w_dtw: float
-    dtw_topk: int
-    rates: Tuple[float, ...]
-    shifts: Tuple[int, ...]
-
-
-def normalize_framewise(chroma: np.ndarray) -> np.ndarray:
-    chroma = np.nan_to_num(chroma, nan=0.0, posinf=0.0, neginf=0.0)
-    norms = np.linalg.norm(chroma, axis=0, keepdims=True)
-    return chroma / np.maximum(norms, 1e-8)
-
-
-def pool_2d(x: np.ndarray, factor: int) -> np.ndarray:
-    if factor <= 1 or x.shape[1] < factor * 8:
-        return x
-    usable = (x.shape[1] // factor) * factor
-    x = x[:, :usable]
-    x = x.reshape(x.shape[0], -1, factor).mean(axis=2)
-    return x
-
-
-def pool_1d(x: np.ndarray, factor: int) -> np.ndarray:
-    if factor <= 1 or x.shape[0] < factor * 8:
-        return x
-    usable = (x.shape[0] // factor) * factor
-    x = x[:usable]
-    x = x.reshape(-1, factor).mean(axis=1)
-    return x
-
-
-def standardize_1d(x: np.ndarray) -> np.ndarray:
-    x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
-    mu = float(np.mean(x))
-    sd = float(np.std(x))
-    if sd <= 1e-8:
-        return np.zeros_like(x)
-    return (x - mu) / sd
-
-
-def stretch_2d(x: np.ndarray, rate: float) -> np.ndarray:
-    n_old = x.shape[1]
-    n_new = max(8, int(round(n_old * rate)))
-    if n_new == n_old:
-        return x
-    old_idx = np.arange(n_old, dtype=np.float64)
-    new_idx = np.linspace(0, n_old - 1, n_new)
-    y = np.vstack([np.interp(new_idx, old_idx, row) for row in x])
-    return normalize_framewise(y)
-
-
-def stretch_1d(x: np.ndarray, rate: float) -> np.ndarray:
-    n_old = x.shape[0]
-    n_new = max(8, int(round(n_old * rate)))
-    if n_new == n_old:
-        return x
-    old_idx = np.arange(n_old, dtype=np.float64)
-    new_idx = np.linspace(0, n_old - 1, n_new)
-    return np.interp(new_idx, old_idx, x)
-
-
-def select_melody_instrument(pm: pretty_midi.PrettyMIDI) -> Optional[pretty_midi.Instrument]:
-    candidates = []
-    for inst in pm.instruments:
-        if inst.is_drum or not inst.notes:
-            continue
-        pitches = np.array([n.pitch for n in inst.notes], dtype=np.float64)
-        candidates.append((float(np.percentile(pitches, 75)), float(np.median(pitches)), len(inst.notes), inst))
-    if not candidates:
-        return None
-    candidates.sort(reverse=True, key=lambda x: (x[0], x[1], x[2]))
-    return candidates[0][3]
-
-
-def trim_start_frame(total_frames: int, beat_times: np.ndarray) -> int:
-    if beat_times.size >= 5:
-        start = int(round(beat_times[4] * FPS))
-        if 0 <= start < total_frames - 8:
-            return start
-    return 0
-
-
-def extract_midi_onset(pm: pretty_midi.PrettyMIDI, total_frames: int, start_frame: int) -> np.ndarray:
-    onset = np.zeros(total_frames, dtype=np.float64)
-    for inst in pm.instruments:
-        if inst.is_drum:
-            continue
-        for note in inst.notes:
-            idx = int(round(note.start * FPS))
-            if 0 <= idx < total_frames:
-                onset[idx] += max(note.velocity, 1) / 127.0
-    onset = onset[start_frame:]
-    onset = ndimage.gaussian_filter1d(onset, sigma=1.0)
-    onset = pool_1d(onset, POOL)
-    return standardize_1d(onset)
-
-
-def extract_midi_features(midi_path: str) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
-    pm = pretty_midi.PrettyMIDI(midi_path)
-
-    all_pm = pretty_midi.PrettyMIDI()
-    for inst in pm.instruments:
-        if not inst.is_drum:
-            all_pm.instruments.append(inst)
-    if not all_pm.instruments:
-        return None
-
-    mel_inst = select_melody_instrument(pm)
-    if mel_inst is None:
-        return None
-    mel_pm = pretty_midi.PrettyMIDI()
-    mel_pm.instruments.append(mel_inst)
-
-    all_ch = all_pm.get_chroma(fs=FPS)
-    mel_ch = mel_pm.get_chroma(fs=FPS)
-
-    if all_ch.shape[1] < 8 or mel_ch.shape[1] < 8:
-        return None
-
-    start = trim_start_frame(all_ch.shape[1], pm.get_beats())
-    all_ch = all_ch[:, start:]
-    mel_ch = mel_ch[:, start:]
-
-    all_ch = ndimage.uniform_filter1d(all_ch, size=5, axis=1, mode="nearest")
-    mel_ch = ndimage.uniform_filter1d(mel_ch, size=5, axis=1, mode="nearest")
-
-    all_ch = pool_2d(normalize_framewise(all_ch), POOL)
-    mel_ch = pool_2d(normalize_framewise(mel_ch), POOL)
-
-    if all_ch.shape[1] < 8 or mel_ch.shape[1] < 8:
-        return None
-
-    total_frames = int(np.ceil(pm.get_end_time() * FPS)) + 1
-    onset = extract_midi_onset(pm, total_frames, start)
-    if onset.shape[0] < 8:
-        return None
-
-    return all_ch, mel_ch, onset
-
-
-def extract_audio_features(y: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    y_h, y_p = librosa.effects.hpss(y)
-
-    ch_all = librosa.feature.chroma_cens(y=y_h, sr=SR, hop_length=HOP_LENGTH)
-    y_mel = librosa.effects.preemphasis(y_h)
-    ch_mel = librosa.feature.chroma_cqt(
-        y=y_mel,
-        sr=SR,
-        hop_length=HOP_LENGTH,
-        bins_per_octave=36,
-        fmin=librosa.note_to_hz("C4"),
-        n_octaves=3,
-    )
-
-    onset = librosa.onset.onset_strength(y=y_p, sr=SR, hop_length=HOP_LENGTH)
-
-    ch_all = ndimage.uniform_filter1d(ch_all, size=5, axis=1, mode="nearest")
-    ch_mel = ndimage.uniform_filter1d(ch_mel, size=5, axis=1, mode="nearest")
-
-    ch_all = pool_2d(normalize_framewise(ch_all), POOL)
-    ch_mel = pool_2d(normalize_framewise(ch_mel), POOL)
-    onset = pool_1d(ndimage.gaussian_filter1d(onset, sigma=1.0), POOL)
-    onset = standardize_1d(onset)
-
-    return ch_all, ch_mel, onset
-
-
-def corr_similarity_2d(short_x: np.ndarray, long_y: np.ndarray) -> float:
-    if short_x.shape[1] > long_y.shape[1]:
-        short_x, long_y = long_y, short_x
-    if short_x.shape[1] < 4:
-        return 0.0
-
-    c = None
-    for k in range(short_x.shape[0]):
-        ck = signal.correlate(long_y[k], short_x[k], mode="valid")
-        if c is None:
-            c = ck
-        else:
-            c += ck
-
-    best = float(np.max(c)) / max(short_x.shape[1], 1)
-    return float(np.clip(best, -1.0, 1.0))
-
-
-def corr_similarity_1d(short_x: np.ndarray, long_y: np.ndarray) -> float:
-    if short_x.shape[0] > long_y.shape[0]:
-        short_x, long_y = long_y, short_x
-    if short_x.shape[0] < 4:
-        return 0.0
-
-    c = signal.correlate(long_y, short_x, mode="valid")
-    denom = max(short_x.shape[0], 1)
-    best = float(np.max(c)) / denom
-    return float(np.clip(best, -3.0, 3.0))
-
-
-def best_similarity_2d(
-    audio_ch: np.ndarray,
-    midi_ch: np.ndarray,
-    shifts: Sequence[int],
-    rates: Sequence[float],
-) -> Tuple[float, int]:
-    best = -1e9
-    best_shift = 0
-    for shift in shifts:
-        shifted = np.roll(midi_ch, shift % 12, axis=0)
-        for rate in rates:
-            stretched = stretch_2d(shifted, rate)
-            sim = corr_similarity_2d(stretched, audio_ch)
-            if sim > best:
-                best = sim
-                best_shift = shift
-    return best, best_shift
-
-
-def best_similarity_1d(audio_onset: np.ndarray, midi_onset: np.ndarray, rates: Sequence[float]) -> float:
-    best = -1e9
-    for rate in rates:
-        stretched = stretch_1d(midi_onset, rate)
-        sim = corr_similarity_1d(stretched, audio_onset)
-        if sim > best:
-            best = sim
-    return best
-
-
-def subseq_dtw_score(audio_ch: np.ndarray, midi_ch: np.ndarray, shift: int) -> float:
-    shifted = np.roll(midi_ch, shift % 12, axis=0)
-    x, y = (audio_ch, shifted) if audio_ch.shape[1] <= shifted.shape[1] else (shifted, audio_ch)
-    try:
-        d, wp = librosa.sequence.dtw(
-            X=x,
-            Y=y,
-            metric="cosine",
-            subseq=True,
-            step_sizes_sigma=np.array([[1, 1], [1, 2], [2, 1]]),
-            weights_add=np.array([0.0, 0.1, 0.1]),
-        )
-        return float(np.nanmin(d[-1, :])) / max(len(wp), 1)
-    except Exception:
-        return float("inf")
-
-
-def minmax(d: Dict[str, float], reverse: bool = False) -> Dict[str, float]:
-    vals = np.array([v for v in d.values() if np.isfinite(v)], dtype=np.float64)
-    if vals.size == 0:
-        return {k: 1.0 for k in d.keys()}
-    lo = float(vals.min())
-    hi = float(vals.max())
-    out = {}
-    if hi - lo < 1e-8:
-        for k, v in d.items():
-            out[k] = 0.0 if np.isfinite(v) else 1.0
-        return out
-    for k, v in d.items():
-        if not np.isfinite(v):
-            out[k] = 1.0
-            continue
-        nv = (v - lo) / (hi - lo)
-        out[k] = 1.0 - nv if reverse else nv
-    return out
+from redzone_arrange.config import (
+    DEFAULT_AUDIO_GLOB as AUDIO_GLOB,
+    DEFAULT_MIDI_GLOB as MIDI_GLOB,
+    FPS,
+    HOP_LENGTH,
+    POOL,
+    SR,
+    V3Config as Config,
+    resolve_audio_paths,
+    resolve_midi_paths,
+)
+from redzone_arrange.features import (
+    extract_audio_features,
+    extract_midi_features,
+    extract_midi_onset,
+    normalize_framewise,
+    pool_1d,
+    pool_2d,
+    select_melody_instrument,
+    standardize_1d,
+    trim_start_frame,
+)
+from redzone_arrange.labels import infer_label
+from redzone_arrange.matching import (
+    best_similarity_1d,
+    best_similarity_2d,
+    corr_similarity_1d,
+    corr_similarity_2d,
+    minmax,
+    rank_query,
+    stretch_1d,
+    stretch_2d,
+    subseq_dtw_score,
+)
 
 
 def infer_known_label(audio_name: str, midi_names: Sequence[str]) -> Optional[str]:
-    upper = audio_name.upper()
-    mapping = {
-        "MORIYA": "MORIYA ZONE.mid",
-        "PRISTINE": "PRISTINE ZONE.mid",
-        "YOUKAI": "YOUKAI ZONE.mid",
-    }
-    for token, label in mapping.items():
-        if token in upper and label in midi_names:
-            return label
-    return None
+    """Infer ground-truth MIDI label from audio filename."""
+    return infer_label(audio_name, midi_names)
 
 
-def generate_synthetic_queries(midi_paths: List[str], n_queries: int, seed: int) -> List[Tuple[str, np.ndarray, str]]:
+def generate_synthetic_queries(
+    midi_paths: List[str],
+    n_queries: int,
+    seed: int,
+) -> List[Tuple[str, np.ndarray, str]]:
     rng = np.random.default_rng(seed)
     picks = list(rng.choice(midi_paths, size=min(n_queries, len(midi_paths)), replace=False))
     out: List[Tuple[str, np.ndarray, str]] = []
@@ -330,54 +81,6 @@ def generate_synthetic_queries(midi_paths: List[str], n_queries: int, seed: int)
         out.append((f"synthetic_{idx:02d}_{os.path.basename(mp)}", y_mix.astype(np.float32), os.path.basename(mp)))
 
     return out
-
-
-def rank_query(
-    audio_feat: Tuple[np.ndarray, np.ndarray, np.ndarray],
-    midi_feat: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray]],
-    cfg: Config,
-) -> List[Tuple[str, float, int]]:
-    a_all, a_mel, a_on = audio_feat
-
-    raw_scores: Dict[str, float] = {}
-    best_shift: Dict[str, int] = {}
-
-    for name, (m_all, m_mel, m_on) in midi_feat.items():
-        sim_all, sh_all = best_similarity_2d(a_all, m_all, cfg.shifts, cfg.rates)
-        sim_mel, sh_mel = best_similarity_2d(a_mel, m_mel, cfg.shifts, cfg.rates)
-        sim_on = best_similarity_1d(a_on, m_on, cfg.rates)
-
-        wsum = cfg.w_all + cfg.w_mel + cfg.w_onset
-        sim = (cfg.w_all * sim_all + cfg.w_mel * sim_mel + cfg.w_onset * sim_on) / max(wsum, 1e-8)
-        raw_scores[name] = sim
-        best_shift[name] = sh_mel if cfg.w_mel >= cfg.w_all else sh_all
-
-    base = minmax(raw_scores, reverse=True)
-
-    if cfg.w_dtw <= 0.0 or cfg.dtw_topk <= 0:
-        ranked = [(name, base[name], best_shift[name]) for name in midi_feat.keys()]
-        ranked.sort(key=lambda x: x[1])
-        return ranked
-
-    top_names = sorted(base.keys(), key=lambda n: base[n])[: cfg.dtw_topk]
-    dtw_raw: Dict[str, float] = {}
-    for name in top_names:
-        m_all, _, _ = midi_feat[name]
-        shift = best_shift[name]
-        dtw_raw[name] = subseq_dtw_score(a_all, m_all, shift)
-
-    dtw_norm = minmax(dtw_raw, reverse=False)
-
-    combined: List[Tuple[str, float, int]] = []
-    for name in midi_feat.keys():
-        if name in dtw_norm:
-            score = (1.0 - cfg.w_dtw) * base[name] + cfg.w_dtw * dtw_norm[name]
-        else:
-            score = base[name] + 0.2
-        combined.append((name, score, best_shift[name]))
-
-    combined.sort(key=lambda x: x[1])
-    return combined
 
 
 def evaluate(
@@ -437,9 +140,21 @@ def build_configs() -> List[Config]:
     ]
 
 
-def main() -> None:
-    midi_paths = sorted(glob.glob(MIDI_GLOB))
-    audio_paths = sorted(glob.glob(AUDIO_GLOB))
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Compare V3 correlation-based configurations")
+    parser.add_argument("--audio-glob", default=None, help="Audio file/dir/glob")
+    parser.add_argument("--midi-glob", default=MIDI_GLOB, help="MIDI dir/glob")
+    parser.add_argument("--n-synth", type=int, default=10, help="Number of synthetic queries")
+    return parser.parse_args()
+
+
+def main(
+    audio_glob: Optional[str] = None,
+    midi_glob: Optional[str] = MIDI_GLOB,
+    n_synth: int = 10,
+) -> None:
+    midi_paths = resolve_midi_paths(midi_glob)
+    audio_paths = resolve_audio_paths(audio_glob)
 
     if not midi_paths or not audio_paths:
         raise RuntimeError("Missing input files")
@@ -458,7 +173,7 @@ def main() -> None:
         y, _ = librosa.load(ap, sr=SR, mono=True)
         real_queries.append((os.path.basename(ap), y))
 
-    synth_queries = generate_synthetic_queries(midi_paths, n_queries=10, seed=20260421)
+    synth_queries = generate_synthetic_queries(midi_paths, n_queries=n_synth, seed=20260421)
 
     print(f"Usable MIDI: {len(midi_feat)}")
     print(f"Real queries: {len(real_queries)}")
@@ -499,4 +214,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    args = parse_args()
+    main(audio_glob=args.audio_glob, midi_glob=args.midi_glob, n_synth=args.n_synth)

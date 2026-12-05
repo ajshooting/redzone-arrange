@@ -1,23 +1,33 @@
-import glob
+import argparse
 import os
+from typing import Optional
 
 import librosa
 
-from zone_match_tune_v3 import (
-    AUDIO_GLOB,
-    MIDI_GLOB,
-    Config,
+from redzone_arrange.config import (
+    DEFAULT_MIDI_GLOB,
     SR,
-    extract_audio_features,
-    extract_midi_features,
-    infer_known_label,
-    rank_query,
+    V3Config as Config,
+    resolve_audio_paths,
+    resolve_midi_paths,
 )
+from redzone_arrange.features import extract_audio_features, extract_midi_features
+from redzone_arrange.labels import infer_label
+from redzone_arrange.matching import rank_query
 
 
-def main() -> None:
-    midi_paths = sorted(glob.glob(MIDI_GLOB))
-    audio_paths = sorted(glob.glob(AUDIO_GLOB))
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Grid search V3 hyperparameters")
+    parser.add_argument("--audio-glob", default=None, help="Audio file/dir/glob")
+    parser.add_argument("--midi-glob", default=DEFAULT_MIDI_GLOB, help="MIDI dir/glob")
+    return parser.parse_args()
+
+
+def main(audio_glob: Optional[str] = None, midi_glob: Optional[str] = DEFAULT_MIDI_GLOB) -> None:
+    midi_paths = resolve_midi_paths(midi_glob)
+    audio_paths = resolve_audio_paths(audio_glob)
+    if not midi_paths or not audio_paths:
+        raise RuntimeError("Missing input files")
 
     midi_feat = {}
     for mp in midi_paths:
@@ -29,9 +39,13 @@ def main() -> None:
     for ap in audio_paths:
         q = os.path.basename(ap)
         y, _ = librosa.load(ap, sr=SR, mono=True)
-        label = infer_known_label(q, list(midi_feat.keys()))
+        label = infer_label(q, list(midi_feat.keys()))
         if label is not None:
-            queries.append((q, y, label))
+            # Precompute audio features once outside the grid loop.
+            queries.append((q, extract_audio_features(y), label))
+
+    if not queries:
+        raise RuntimeError("No labeled queries found")
 
     shift_sets = [
         (-3, -2, -1, 0, 1, 2, 3),
@@ -69,8 +83,8 @@ def main() -> None:
                 hit3 = 0
                 rank_map = {}
 
-                for q_name, y, label in queries:
-                    ranked = rank_query(extract_audio_features(y), midi_feat, cfg)
+                for q_name, a_feat, label in queries:
+                    ranked = rank_query(a_feat, midi_feat, cfg)
                     names = [n for n, _, _ in ranked]
                     r = names.index(label) + 1
                     rank_map[q_name] = r
@@ -93,4 +107,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    args = parse_args()
+    main(audio_glob=args.audio_glob, midi_glob=args.midi_glob)
