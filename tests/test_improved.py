@@ -25,6 +25,9 @@ from redzone_arrange.features import (
 )
 from redzone_arrange.improved import (
     ImprovedConfig,
+    JointAlignmentResult,
+    _collect_stage2_shifts,
+    analyze_timeline,
     corr_curves_2d_all_shifts,
     joint_corr_score,
     rank_query_improved,
@@ -183,8 +186,8 @@ class TestImprovedMatcher(unittest.TestCase):
             self.assertEqual(ranked[0][2], true_shift)
             # Only 3 shortlisted candidates (not all 6!) were sent to Stage 2 DTW
             self.assertEqual(len(diag["dtw_raw"]), 3)
-            # At most 3 candidates * 3 local shifts = 9 DTW calls (vs 6 * 7 = 42 in brute-force)
-            self.assertLessEqual(mock_dtw.call_count, 9)
+            # At most 3 candidates * 5 multi-peak shifts = 15 DTW calls (vs 6 * 12 = 72 brute-force)
+            self.assertLessEqual(mock_dtw.call_count, 15)
 
     def test_robust_zscore_resists_single_outlier_and_preserves_good_tail(self) -> None:
         # 5 normal candidates + 1 extreme outlier
@@ -210,6 +213,61 @@ class TestImprovedMatcher(unittest.TestCase):
         sc = subseq_dtw_score(a, m, shift=0)
         self.assertTrue(np.isfinite(sc))
         self.assertLess(sc, 0.1)
+
+    def test_stage2_multi_shift_recovers_fifth_hijack(self) -> None:
+        # Simulate DESIRE ŌTSUKYŌ case: joint hijacked to +2 while melody peak is at -5
+        res = JointAlignmentResult(
+            joint_score=0.45,
+            joint_shift=2,
+            mel_con_score=0.40,
+            mel_con_shift=-5,
+            all_shift=2,
+        )
+        allowed = set(range(-6, 6))
+        shifts = _collect_stage2_shifts(res, radius=1, allowed_shifts=allowed)
+        self.assertIn(2, shifts)
+        self.assertIn(-5, shifts)
+        self.assertLessEqual(len(shifts), 5)
+
+    def test_conditional_intro_trim_preserves_mar_maid_bar1(self) -> None:
+        from redzone_arrange.features import trim_start_frame
+
+        p_mar = "ZONES_midi/MAR-MAID.mid"
+        p_red = "ZONES_midi/RED ZONE.mid"
+        if not (os.path.isfile(p_mar) and os.path.isfile(p_red)):
+            self.skipTest("ZONES_midi files not present")
+
+        pm_mar = pretty_midi.PrettyMIDI(p_mar)
+        st_mar = trim_start_frame(500, pm_mar.get_beats(), roles=classify_midi_tracks(pm_mar))
+        self.assertEqual(st_mar, 0)
+
+        pm_red = pretty_midi.PrettyMIDI(p_red)
+        st_red = trim_start_frame(500, pm_red.get_beats(), roles=classify_midi_tracks(pm_red))
+        self.assertGreater(st_red, 0)
+
+    def test_analyze_timeline_segments_two_song_medley(self) -> None:
+        rng = np.random.default_rng(77)
+        n_midi = 60
+        shared_backing = normalize_framewise(rng.random((12, n_midi)))
+        midi_feats = {
+            f"SONG_{i}.mid": _make_synthetic_song(rng, shared_backing, n_midi, melody_seed=300 + i)
+            for i in range(5)
+        }
+        # Concatenate SONG_1 (+2 semitones) followed by SONG_4 (-3 semitones)
+        s1 = midi_feats["SONG_1.mid"]
+        s4 = midi_feats["SONG_4.mid"]
+        a_all = np.concatenate([np.roll(s1.weighted_corr, 2, axis=0), np.roll(s4.weighted_corr, -3, axis=0)], axis=1)
+        a_mel = np.concatenate([np.roll(s1.melody_corr, 2, axis=0), np.roll(s4.melody_corr, -3, axis=0)], axis=1)
+        a_con = np.concatenate([np.roll(s1.melody_contrast, 2, axis=0), np.roll(s4.melody_contrast, -3, axis=0)], axis=1)
+        medley = AudioImprovedFeatures(all_corr=a_all, melody_corr=a_mel, melody_contrast=a_con, dtw_chroma=a_all)
+
+        cfg = ImprovedConfig(window_rates=(1.0,))
+        segs = analyze_timeline(medley, midi_feats, cfg=cfg, window_sec=2.0, hop_sec=1.5, min_confidence=0.0, pooled_fps=20.0)
+        names = [s.name for s in segs]
+        self.assertEqual(names[0], "SONG_1.mid")
+        self.assertEqual(segs[0].shift, 2)
+        self.assertEqual(names[-1], "SONG_4.mid")
+        self.assertEqual(segs[-1].shift, -3)
 
     def test_real_midi_shared_backing_separation(self) -> None:
         """Pure MIDI check (no audio): verify improved features separate ILLUSION vs LUNATE."""

@@ -1,20 +1,25 @@
-"""Improved two-stage RED ZONE matcher.
+"""Improved two-stage RED ZONE matcher with multi-shift recovery and timeline mode.
 
 Key domain-driven improvements over MY-BEST + V3:
 1. Joint multi-cue FFT alignment: weighted full chroma + true Track-0 melody chroma
    + local-contrast (chord-suppressed) melody chroma are summed at the *exact same*
    (pitch_shift, tempo_rate, time_lag), eliminating contradictory alignments.
-2. Segment-robust alignment verification: evaluates 4 equal sub-segments of the best
+2. Parallel melody-focused (`mel+con`) alignment tracking: tracks the best
+   (melody + local-contrast) score and shift alongside the full joint score at zero
+   extra FFT cost. This prevents noisy/reharmonized backing tracks (e.g. railway
+   MADs) from hijacking the pitch shift to a perfect-5th (+7 semitone) harmonic ghost.
+3. Segment-robust alignment verification: evaluates 4 equal sub-segments of the best
    aligned loop and blends full-loop correlation with top-3-of-4 segment mean so a
    localized 1-bar MAD SFX/cut does not ruin the true match.
-3. Multi-window audio voting: slices longer audio clips into overlapping windows and
-   aggregates reciprocal-rank votes across windows.
-4. Two-stage lightweight candidate shortlisting: Stage 1 (fast FFT) shortlists 52 -> K
-   candidates and estimates each candidate's pitch shift; Stage 2 runs track-weighted
-   subsequence DTW ONLY on top-K candidates and only over (best_shift +/- 1), cutting
-   DTW compute by ~10x.
-5. Robust Z-score fusion: replaces fragile Min-Max scaling with clipped median/MAD
-   Z-scores so single outliers cannot distort score blending.
+4. Confidence-weighted multi-window audio voting: slices longer audio clips into
+   overlapping windows across a wide tempo grid and weights each window by its
+   top1-vs-median margin, automatically suppressing non-ZONE intro/outro windows.
+5. Two-stage lightweight candidate shortlisting with multi-peak shift DTW: Stage 1
+   shortlists 52 -> K candidates; Stage 2 runs track-weighted subsequence DTW ONLY
+   on top-K candidates across the unique union of (joint_shift +/- 1) plus
+   melody-best and all-best shifts — eliminating single-shift lock-in while still
+   cutting DTW compute by ~8x.
+6. Robust Z-score fusion (upper-tail clip only) + timeline segmentation for medleys.
 """
 
 from __future__ import annotations
@@ -25,7 +30,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 from scipy import fft
 
-from .config import FPS, POOL, SHIFT_RANGE
+from .config import FPS, POOL
 from .features import AudioImprovedFeatures, MidiImprovedFeatures
 from .matching import stretch_2d, subseq_dtw_score
 
@@ -33,32 +38,56 @@ RankedList = List[Tuple[str, float, int]]
 
 
 @dataclass(frozen=True)
+class JointAlignmentResult:
+    """Alignment outputs extracted from a single shared-FFT pass over (rate, shift)."""
+
+    joint_score: float
+    joint_shift: int
+    mel_con_score: float
+    mel_con_shift: int
+    all_shift: int
+
+
+@dataclass(frozen=True)
+class TimelineSegment:
+    """Predicted ZONE arrange for a time range inside a longer audio / medley."""
+
+    start_sec: float
+    end_sec: float
+    name: str
+    shift: int
+    confidence: float
+    similarity: float
+
+
+@dataclass(frozen=True)
 class ImprovedConfig:
     """Hyperparameters for the improved two-stage matching pipeline."""
 
     # Stage 1: joint multi-cue alignment weights
-    w_all: float = 0.45
+    w_all: float = 0.35
     w_mel: float = 0.30
-    w_contrast: float = 0.25
+    w_contrast: float = 0.35
     # Blend between full aligned loop and top-3-of-4 robust segment mean
     segment_robust_weight: float = 0.35
     n_segments: int = 4
-    # Search space (full 12 semitones in Stage 1 FFT handles >=4 semitone transpositions)
+    # Search space (full 12 semitones + wide tempo range for fast/slow 音MADs)
     shifts: Tuple[int, ...] = (-6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5)
-    rates: Tuple[float, ...] = (0.92, 0.96, 1.00, 1.04, 1.08)
-    window_rates: Tuple[float, ...] = (0.96, 1.00, 1.04)
+    rates: Tuple[float, ...] = (0.88, 0.92, 0.96, 1.00, 1.04, 1.08, 1.12)
+    window_rates: Tuple[float, ...] = (0.90, 0.95, 1.00, 1.05, 1.10)
     # Stage 1b: multi-window audio voting
     window_sec: float = 6.0
     window_hop_sec: float = 3.0
     max_windows: int = 8
     window_rrf_k: int = 12
-    # Stage 2: targeted top-K track-weighted DTW reranking
-    stage2_topk: int = 12
+    # Stage 2: targeted top-K track-weighted DTW reranking (multi-peak shifts)
+    stage2_topk: int = 14
     stage2_shift_radius: int = 1
     # Stage 3: robust Z-score fusion weights (lower score = better match)
-    fuse_w_joint: float = 0.45
+    fuse_w_joint: float = 0.30
+    fuse_w_mel_con: float = 0.20
     fuse_w_window: float = 0.20
-    fuse_w_dtw: float = 0.35
+    fuse_w_dtw: float = 0.30
     outside_stage2_penalty: float = 1.5
 
 
@@ -160,6 +189,102 @@ def _segment_robust_score(
     return float(np.mean(seg_means[1:]))
 
 
+def joint_corr_details(
+    audio_feat: AudioImprovedFeatures,
+    midi_feat: MidiImprovedFeatures,
+    cfg: ImprovedConfig,
+    rates: Optional[Sequence[float]] = None,
+    use_segment_robust: bool = True,
+) -> JointAlignmentResult:
+    """Compute joint, melody+contrast, and all-chroma peaks in a single shared-FFT pass."""
+    rate_grid = rates if rates is not None else cfg.rates
+    wsum = max(cfg.w_all + cfg.w_mel + cfg.w_contrast, 1e-8)
+    w_mc_sum = max(cfg.w_mel + cfg.w_contrast, 1e-8)
+
+    best_joint = -1e9
+    best_joint_shift = 0
+    best_lag = 0
+    best_rate_arrays: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, bool]] = None
+
+    best_mc = -1e9
+    best_mc_shift = 0
+
+    best_all = -1e9
+    best_all_shift = 0
+
+    alen = min(
+        audio_feat.all_corr.shape[1],
+        audio_feat.melody_corr.shape[1],
+        audio_feat.melody_contrast.shape[1],
+    )
+    a_all = audio_feat.all_corr[:, :alen]
+    a_mel = audio_feat.melody_corr[:, :alen]
+    a_con = audio_feat.melody_contrast[:, :alen]
+
+    for rate in rate_grid:
+        m_all = stretch_2d(midi_feat.weighted_corr, rate)
+        m_mel = stretch_2d(midi_feat.melody_corr, rate)
+        m_con = stretch_2d(midi_feat.melody_contrast, rate)
+
+        mlen = min(m_all.shape[1], m_mel.shape[1], m_con.shape[1])
+        m_all, m_mel, m_con = m_all[:, :mlen], m_mel[:, :mlen], m_con[:, :mlen]
+
+        c_all, midi_shorter = corr_curves_2d_all_shifts(a_all, m_all, cfg.shifts)
+        c_mel, _ = corr_curves_2d_all_shifts(a_mel, m_mel, cfg.shifts)
+        c_con, _ = corr_curves_2d_all_shifts(a_con, m_con, cfg.shifts)
+
+        for shift in cfg.shifts:
+            ca = c_all[shift]
+            cm = c_mel[shift]
+            cc = c_con[shift]
+
+            joint_curve = (cfg.w_all * ca + cfg.w_mel * cm + cfg.w_contrast * cc) / wsum
+            lag = int(np.argmax(joint_curve))
+            val = float(joint_curve[lag])
+            if val > best_joint:
+                best_joint = val
+                best_joint_shift = shift
+                best_lag = lag
+                best_rate_arrays = (m_all, m_mel, m_con, midi_shorter)
+
+            mc_curve = (cfg.w_mel * cm + cfg.w_contrast * cc) / w_mc_sum
+            mc_val = float(np.max(mc_curve))
+            if mc_val > best_mc:
+                best_mc = mc_val
+                best_mc_shift = shift
+
+            all_val = float(np.max(ca))
+            if all_val > best_all:
+                best_all = all_val
+                best_all_shift = shift
+
+    final_joint = best_joint
+    if use_segment_robust and best_rate_arrays is not None and cfg.segment_robust_weight > 0.0:
+        m_all, m_mel, m_con, midi_shorter = best_rate_arrays
+        seg_score = _segment_robust_score(
+            a_all,
+            a_mel,
+            a_con,
+            m_all,
+            m_mel,
+            m_con,
+            best_joint_shift,
+            best_lag,
+            midi_shorter,
+            cfg,
+        )
+        w_seg = cfg.segment_robust_weight
+        final_joint = float((1.0 - w_seg) * best_joint + w_seg * seg_score)
+
+    return JointAlignmentResult(
+        joint_score=final_joint,
+        joint_shift=best_joint_shift,
+        mel_con_score=best_mc,
+        mel_con_shift=best_mc_shift,
+        all_shift=best_all_shift,
+    )
+
+
 def joint_corr_score(
     audio_feat: AudioImprovedFeatures,
     midi_feat: MidiImprovedFeatures,
@@ -167,75 +292,61 @@ def joint_corr_score(
     rates: Optional[Sequence[float]] = None,
     use_segment_robust: bool = True,
 ) -> Tuple[float, int]:
-    """Find best joint (shift, rate, time_lag) alignment across all three cues."""
-    rate_grid = rates if rates is not None else cfg.rates
-    wsum = max(cfg.w_all + cfg.w_mel + cfg.w_contrast, 1e-8)
+    """Return best joint (similarity, pitch_shift) across all three cues."""
+    res = joint_corr_details(
+        audio_feat,
+        midi_feat,
+        cfg,
+        rates=rates,
+        use_segment_robust=use_segment_robust,
+    )
+    return res.joint_score, res.joint_shift
 
-    best_joint = -1e9
-    best_shift = 0
-    best_lag = 0
-    best_rate_arrays: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, bool]] = None
 
-    for rate in rate_grid:
-        m_all = stretch_2d(midi_feat.weighted_corr, rate)
-        m_mel = stretch_2d(midi_feat.melody_corr, rate)
-        m_con = stretch_2d(midi_feat.melody_contrast, rate)
-
-        # Ensure all 3 stretched MIDI arrays share exact length.
-        mlen = min(m_all.shape[1], m_mel.shape[1], m_con.shape[1])
-        m_all, m_mel, m_con = m_all[:, :mlen], m_mel[:, :mlen], m_con[:, :mlen]
-
-        alen = min(
-            audio_feat.all_corr.shape[1],
-            audio_feat.melody_corr.shape[1],
-            audio_feat.melody_contrast.shape[1],
-        )
-        a_all = audio_feat.all_corr[:, :alen]
-        a_mel = audio_feat.melody_corr[:, :alen]
-        a_con = audio_feat.melody_contrast[:, :alen]
-
-        c_all, midi_shorter = corr_curves_2d_all_shifts(a_all, m_all, cfg.shifts)
-        c_mel, _ = corr_curves_2d_all_shifts(a_mel, m_mel, cfg.shifts)
-        c_con, _ = corr_curves_2d_all_shifts(a_con, m_con, cfg.shifts)
-
-        for shift in cfg.shifts:
-            joint_curve = (
-                cfg.w_all * c_all[shift]
-                + cfg.w_mel * c_mel[shift]
-                + cfg.w_contrast * c_con[shift]
-            ) / wsum
-            lag = int(np.argmax(joint_curve))
-            val = float(joint_curve[lag])
-            if val > best_joint:
-                best_joint = val
-                best_shift = shift
-                best_lag = lag
-                best_rate_arrays = (m_all, m_mel, m_con, midi_shorter)
-
-    if not use_segment_robust or best_rate_arrays is None or cfg.segment_robust_weight <= 0.0:
-        return best_joint, best_shift
-
-    m_all, m_mel, m_con, midi_shorter = best_rate_arrays
-    alen = min(
+def slice_audio_windows_with_bounds(
+    audio_feat: AudioImprovedFeatures,
+    window_sec: float,
+    hop_sec: float,
+    max_windows: Optional[int],
+    pooled_fps: float = FPS / POOL,
+) -> List[Tuple[float, float, AudioImprovedFeatures]]:
+    """Slice pooled audio features into overlapping windows with (start_sec, end_sec)."""
+    total_frames = min(
         audio_feat.all_corr.shape[1],
         audio_feat.melody_corr.shape[1],
         audio_feat.melody_contrast.shape[1],
     )
-    seg_score = _segment_robust_score(
-        audio_feat.all_corr[:, :alen],
-        audio_feat.melody_corr[:, :alen],
-        audio_feat.melody_contrast[:, :alen],
-        m_all,
-        m_mel,
-        m_con,
-        best_shift,
-        best_lag,
-        midi_shorter,
-        cfg,
-    )
-    w_seg = cfg.segment_robust_weight
-    blended = (1.0 - w_seg) * best_joint + w_seg * seg_score
-    return float(blended), best_shift
+    total_sec = total_frames / max(pooled_fps, 1e-8)
+    win_frames = max(16, int(round(window_sec * pooled_fps)))
+    hop_frames = max(8, int(round(hop_sec * pooled_fps)))
+
+    if total_frames < int(win_frames * 1.25):
+        return [(0.0, total_sec, audio_feat)]
+
+    starts = list(range(0, max(total_frames - win_frames, 0) + 1, hop_frames))
+    if starts[-1] + win_frames < total_frames:
+        starts.append(total_frames - win_frames)
+
+    if max_windows is not None and len(starts) > max_windows:
+        idx = np.linspace(0, len(starts) - 1, max_windows, dtype=int)
+        starts = [starts[i] for i in idx]
+
+    windows: List[Tuple[float, float, AudioImprovedFeatures]] = []
+    for st in starts:
+        ed = st + win_frames
+        windows.append(
+            (
+                st / pooled_fps,
+                ed / pooled_fps,
+                AudioImprovedFeatures(
+                    all_corr=audio_feat.all_corr[:, st:ed],
+                    melody_corr=audio_feat.melody_corr[:, st:ed],
+                    melody_contrast=audio_feat.melody_contrast[:, st:ed],
+                    dtw_chroma=audio_feat.dtw_chroma,
+                ),
+            )
+        )
+    return windows
 
 
 def slice_audio_windows(
@@ -246,37 +357,16 @@ def slice_audio_windows(
     pooled_fps: float = FPS / POOL,
 ) -> List[AudioImprovedFeatures]:
     """Slice pooled audio features into overlapping windows for multi-window voting."""
-    total_frames = min(
-        audio_feat.all_corr.shape[1],
-        audio_feat.melody_corr.shape[1],
-        audio_feat.melody_contrast.shape[1],
-    )
-    win_frames = max(16, int(round(window_sec * pooled_fps)))
-    hop_frames = max(8, int(round(hop_sec * pooled_fps)))
-
-    if total_frames < int(win_frames * 1.25):
-        return [audio_feat]
-
-    starts = list(range(0, max(total_frames - win_frames, 0) + 1, hop_frames))
-    if starts[-1] + win_frames < total_frames:
-        starts.append(total_frames - win_frames)
-
-    if len(starts) > max_windows:
-        idx = np.linspace(0, len(starts) - 1, max_windows, dtype=int)
-        starts = [starts[i] for i in idx]
-
-    windows: List[AudioImprovedFeatures] = []
-    for st in starts:
-        ed = st + win_frames
-        windows.append(
-            AudioImprovedFeatures(
-                all_corr=audio_feat.all_corr[:, st:ed],
-                melody_corr=audio_feat.melody_corr[:, st:ed],
-                melody_contrast=audio_feat.melody_contrast[:, st:ed],
-                dtw_chroma=audio_feat.dtw_chroma,
-            )
+    return [
+        wf
+        for _, _, wf in slice_audio_windows_with_bounds(
+            audio_feat,
+            window_sec=window_sec,
+            hop_sec=hop_sec,
+            max_windows=max_windows,
+            pooled_fps=pooled_fps,
         )
-    return windows
+    ]
 
 
 def window_vote_scores(
@@ -285,7 +375,7 @@ def window_vote_scores(
     cfg: ImprovedConfig,
     pooled_fps: float = FPS / POOL,
 ) -> Dict[str, float]:
-    """Rank candidates per audio window and aggregate reciprocal-rank votes (higher=better)."""
+    """Rank candidates per audio window with confidence-weighted RRF voting (higher=better)."""
     windows = slice_audio_windows(
         audio_feat,
         window_sec=cfg.window_sec,
@@ -303,20 +393,20 @@ def window_vote_scores(
     for w_feat in windows:
         w_scores = []
         for name, m_feat in midi_feats.items():
-            sim, _ = joint_corr_score(
+            res = joint_corr_details(
                 w_feat,
                 m_feat,
                 cfg,
                 rates=cfg.window_rates,
                 use_segment_robust=False,
             )
+            # Blend joint + melody-focused score per window to resist backing noise
+            sim = 0.65 * res.joint_score + 0.35 * res.mel_con_score
             w_scores.append((name, sim))
         w_scores.sort(key=lambda x: x[1], reverse=True)
 
         sims = np.array([s for _, s in w_scores], dtype=np.float64)
         med_sim = float(np.median(sims))
-        # Weight each window by how strongly its top match stands out above the
-        # candidate median, automatically suppressing non-ZONE intro/outro/SFX windows.
         conf = max(float(w_scores[0][1]) - med_sim, 0.0) ** 2
         total_conf += conf
 
@@ -361,6 +451,34 @@ def robust_zscore(
     return out
 
 
+def _collect_stage2_shifts(
+    res: JointAlignmentResult,
+    radius: int,
+    allowed_shifts: set[int],
+) -> List[int]:
+    """Build multi-peak candidate shift set for Stage 2 DTW.
+
+    Includes ``joint_shift +/- radius`` plus the melody+contrast peak and
+    all-chroma peak so a fifth-harmonic ghost on ``all`` cannot lock out the
+    true melody shift.
+    """
+    shifts: List[int] = []
+    # Put Stage 1 center shift first so exact DTW ties preserve the Stage 1 shift.
+    offsets = [0]
+    for step in range(1, radius + 1):
+        offsets.extend((-step, step))
+    for d in offsets:
+        s_wrapped = ((res.joint_shift + d + 6) % 12) - 6
+        if s_wrapped in allowed_shifts and s_wrapped not in shifts:
+            shifts.append(s_wrapped)
+    for extra in (res.mel_con_shift, res.all_shift):
+        if extra in allowed_shifts and extra not in shifts:
+            shifts.append(extra)
+    if not shifts:
+        shifts.append(res.joint_shift)
+    return shifts
+
+
 def rank_query_improved(
     audio_feat: AudioImprovedFeatures,
     midi_feats: Dict[str, MidiImprovedFeatures],
@@ -371,22 +489,24 @@ def rank_query_improved(
 
     Returns:
       (ranked_list, diagnostics)
-      where ``ranked_list`` is sorted lower-score-first ``[(name, score, shift), ...]``,
-      and ``diagnostics`` exposes raw Stage 1, window-vote, and Stage 2 DTW scores.
+      where ``ranked_list`` is sorted lower-score-first ``[(name, score, shift), ...]``.
     """
     cfg = cfg or ImprovedConfig()
     if not midi_feats:
         return [], {}
 
-    # --- Stage 1: Fast joint multi-cue FFT alignment over all candidates ---
+    # --- Stage 1: Fast shared-FFT joint + melody-focused alignment over all candidates ---
     joint_raw: Dict[str, float] = {}
-    stage1_shifts: Dict[str, int] = {}
-    for name, m_feat in midi_feats.items():
-        sim, shift = joint_corr_score(audio_feat, m_feat, cfg, use_segment_robust=True)
-        joint_raw[name] = sim
-        stage1_shifts[name] = shift
+    mel_con_raw: Dict[str, float] = {}
+    stage1_details: Dict[str, JointAlignmentResult] = {}
 
-    # --- Stage 1b: Multi-window audio voting ---
+    for name, m_feat in midi_feats.items():
+        res = joint_corr_details(audio_feat, m_feat, cfg, use_segment_robust=True)
+        stage1_details[name] = res
+        joint_raw[name] = res.joint_score
+        mel_con_raw[name] = res.mel_con_score
+
+    # --- Stage 1b: Confidence-weighted multi-window audio voting ---
     win_raw = (
         window_vote_scores(audio_feat, midi_feats, cfg, pooled_fps=pooled_fps)
         if cfg.fuse_w_window > 0.0
@@ -394,35 +514,38 @@ def rank_query_improved(
     )
 
     z_joint = robust_zscore(joint_raw, higher_is_better=True)
-    z_win = robust_zscore(win_raw, higher_is_better=True) if cfg.fuse_w_window > 0.0 else {n: 0.0 for n in midi_feats}
+    z_mc = robust_zscore(mel_con_raw, higher_is_better=True)
+    z_win = (
+        robust_zscore(win_raw, higher_is_better=True)
+        if cfg.fuse_w_window > 0.0
+        else {n: 0.0 for n in midi_feats}
+    )
 
-    # Pre-rank for Stage 2 shortlisting
-    s1_denom = max(cfg.fuse_w_joint + cfg.fuse_w_window, 1e-8)
+    # Pre-rank for Stage 2 shortlisting (combines joint, melody+contrast, and window vote)
+    s1_denom = max(cfg.fuse_w_joint + cfg.fuse_w_mel_con + cfg.fuse_w_window, 1e-8)
     s1_combined = {
-        name: (cfg.fuse_w_joint * z_joint[name] + cfg.fuse_w_window * z_win[name]) / s1_denom
+        name: (
+            cfg.fuse_w_joint * z_joint[name]
+            + cfg.fuse_w_mel_con * z_mc[name]
+            + cfg.fuse_w_window * z_win[name]
+        )
+        / s1_denom
         for name in midi_feats.keys()
     }
     shortlist = sorted(s1_combined.keys(), key=lambda n: s1_combined[n])[: max(cfg.stage2_topk, 0)]
 
-    # --- Stage 2: Targeted Track-Weighted DTW reranking on top-K only ---
+    # --- Stage 2: Targeted Multi-Shift Track-Weighted DTW reranking on top-K only ---
     dtw_raw: Dict[str, float] = {}
     dtw_shifts: Dict[str, int] = {}
     allowed_shifts = set(cfg.shifts)
 
     if cfg.fuse_w_dtw > 0.0 and shortlist:
         for name in shortlist:
-            center = stage1_shifts[name]
-            local_shifts = []
-            for d in range(-cfg.stage2_shift_radius, cfg.stage2_shift_radius + 1):
-                # Wrap cleanly into [-6, +5] semitones
-                s_wrapped = ((center + d + 6) % 12) - 6
-                if s_wrapped in allowed_shifts and s_wrapped not in local_shifts:
-                    local_shifts.append(s_wrapped)
-            if not local_shifts:
-                local_shifts = [center]
+            res = stage1_details[name]
+            local_shifts = _collect_stage2_shifts(res, cfg.stage2_shift_radius, allowed_shifts)
 
             best_dtw = float("inf")
-            best_sh = center
+            best_sh = res.joint_shift
             m_dtw = midi_feats[name].weighted_dtw
             for sh in local_shifts:
                 sc = subseq_dtw_score(audio_feat.dtw_chroma, m_dtw, sh)
@@ -437,29 +560,101 @@ def rank_query_improved(
     # --- Stage 3: Robust Z-score fusion ---
     final_rows: RankedList = []
     for name in midi_feats.keys():
+        res = stage1_details[name]
+        base = (
+            cfg.fuse_w_joint * z_joint[name]
+            + cfg.fuse_w_mel_con * z_mc[name]
+            + cfg.fuse_w_window * z_win[name]
+        )
         if name in z_dtw:
-            score = (
-                cfg.fuse_w_joint * z_joint[name]
-                + cfg.fuse_w_window * z_win[name]
-                + cfg.fuse_w_dtw * z_dtw[name]
-            )
-            shift = dtw_shifts[name] if cfg.fuse_w_dtw >= cfg.fuse_w_joint else stage1_shifts[name]
+            score = base + cfg.fuse_w_dtw * z_dtw[name]
+            shift = dtw_shifts[name]
         else:
-            score = (
-                cfg.fuse_w_joint * z_joint[name]
-                + cfg.fuse_w_window * z_win[name]
-                + cfg.fuse_w_dtw * cfg.outside_stage2_penalty
-            )
-            shift = stage1_shifts[name]
+            score = base + cfg.fuse_w_dtw * cfg.outside_stage2_penalty
+            shift = res.mel_con_shift if z_mc[name] < z_joint[name] else res.joint_shift
         final_rows.append((name, float(score), int(shift)))
 
     final_rows.sort(key=lambda x: x[1])
     diagnostics = {
         "joint_raw": joint_raw,
+        "mel_con_raw": mel_con_raw,
         "window_raw": win_raw,
         "dtw_raw": dtw_raw,
     }
     return final_rows, diagnostics
+
+
+def analyze_timeline(
+    audio_feat: AudioImprovedFeatures,
+    midi_feats: Dict[str, MidiImprovedFeatures],
+    cfg: Optional[ImprovedConfig] = None,
+    window_sec: float = 6.0,
+    hop_sec: float = 3.0,
+    min_confidence: float = 0.0,
+    merge_adjacent: bool = True,
+    pooled_fps: float = FPS / POOL,
+) -> List[TimelineSegment]:
+    """Identify which ZONE arrange plays across sliding time windows (for medleys/collabs)."""
+    cfg = cfg or ImprovedConfig()
+    if not midi_feats:
+        return []
+
+    windows = slice_audio_windows_with_bounds(
+        audio_feat,
+        window_sec=window_sec,
+        hop_sec=hop_sec,
+        max_windows=None,
+        pooled_fps=pooled_fps,
+    )
+
+    raw_segments: List[TimelineSegment] = []
+    for st_sec, ed_sec, w_feat in windows:
+        scored: List[Tuple[str, float, int]] = []
+        for name, m_feat in midi_feats.items():
+            res = joint_corr_details(
+                w_feat,
+                m_feat,
+                cfg,
+                rates=cfg.window_rates,
+                use_segment_robust=False,
+            )
+            sim = 0.65 * res.joint_score + 0.35 * res.mel_con_score
+            scored.append((name, sim, res.joint_shift))
+        scored.sort(key=lambda x: x[1], reverse=True)
+
+        med_sim = float(np.median([s for _, s, _ in scored]))
+        top_name, top_sim, top_sh = scored[0]
+        conf = max(top_sim - med_sim, 0.0)
+        label = top_name if conf >= min_confidence else "(unknown / non-ZONE)"
+        raw_segments.append(
+            TimelineSegment(
+                start_sec=st_sec,
+                end_sec=ed_sec,
+                name=label,
+                shift=top_sh if label != "(unknown / non-ZONE)" else 0,
+                confidence=conf,
+                similarity=top_sim,
+            )
+        )
+
+    if not merge_adjacent or len(raw_segments) <= 1:
+        return raw_segments
+
+    merged: List[TimelineSegment] = [raw_segments[0]]
+    for seg in raw_segments[1:]:
+        prev = merged[-1]
+        if seg.name == prev.name and seg.shift == prev.shift:
+            merged[-1] = TimelineSegment(
+                start_sec=prev.start_sec,
+                end_sec=seg.end_sec,
+                name=prev.name,
+                shift=prev.shift,
+                confidence=max(prev.confidence, seg.confidence),
+                similarity=max(prev.similarity, seg.similarity),
+            )
+        else:
+            merged.append(seg)
+    return merged
 
 
 def save_midi_cache(cache_path: str, midi_feats: Dict[str, MidiImprovedFeatures]) -> None:

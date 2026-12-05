@@ -109,10 +109,30 @@ def standardize_1d(x: np.ndarray) -> np.ndarray:
     return (x - mu) / sd
 
 
-def trim_start_frame(total_frames: int, beat_times: np.ndarray, fs: float = FPS) -> int:
-    """Return frame index after the first 4 beats (1 bar), if safe to trim."""
+def trim_start_frame(
+    total_frames: int,
+    beat_times: np.ndarray,
+    fs: float = FPS,
+    roles: Optional[Dict[str, pretty_midi.Instrument]] = None,
+) -> int:
+    """Return frame index after the first 4 beats (1 bar) when a pickup bar exists.
+
+    If ``roles`` is provided, only trims the first bar when backing tracks
+    (chord/arpeggio/bass) actually start near or after ``beat_times[4]``.
+    Songs whose full backing already begins at t=0 (e.g. ``MAR-MAID.mid``)
+    are kept untrimmed so Bar 1 is preserved.
+    """
     if beat_times.size >= 5:
-        start = int(round(beat_times[4] * fs))
+        beat4_time = float(beat_times[4])
+        if roles is not None:
+            backing_starts = [
+                min(n.start for n in inst.notes)
+                for role, inst in roles.items()
+                if role != "melody" and inst.notes
+            ]
+            if backing_starts and min(backing_starts) < 0.5 * beat4_time:
+                return 0
+        start = int(round(beat4_time * fs))
         if 0 <= start < total_frames - 8:
             return start
     return 0
@@ -409,7 +429,7 @@ def extract_midi_improved(
     times = np.arange(n_frames, dtype=np.float64) / fs
 
     role_chromas = {role: inst.get_chroma(fs=fs, times=times) for role, inst in roles.items()}
-    start = trim_start_frame(n_frames, pm.get_beats(), fs=fs)
+    start = trim_start_frame(n_frames, pm.get_beats(), fs=fs, roles=roles)
     role_chromas = {role: ch[:, start:] for role, ch in role_chromas.items()}
 
     if role_chromas["melody"].shape[1] < 16:

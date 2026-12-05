@@ -71,9 +71,21 @@ MIDI メタデータとトラック別クロマの解析により、従来手法
 - 曲別順位（2段階フル・全12半音）: `YOUKAI=1`, `ILLUSION=1 (+4半音)`, `PRISTINE=1`, `SECOND=1`, `MORIYA=1`, `DARK=1`、`Mermaid Kokkoro=6`（自動ラベル `MERMAID ZONE.mid` 基準）。
 - ※ `Mermaid Kokkoro [gBgvCXFJu3o].mp3` の 1 位予測は `MAR-MAID.mid`（`shift=+0`）であり、実際の原曲 MIDI が `MAR-MAID.mid` であるため実質 **7/7 (100%)** 相当。
 
+### 3.2 拡充データセットでの検証 (`zone_sounds2` 47 曲・22 アレンジ × 52 MIDI)
+
+YouTube プレイリスト＋主要不足アレンジ検索により 47 曲（22 アレンジ）へ拡充し、原因分析に基づく 4 つの改善（条件付き先頭小節トリム、`mel+con` 単独シグナルの同時抽出、Stage 2 マルチシフト探索、広域テンポ `0.88..1.12`）を比較計測した結果：
+
+| バージョン | 自動ラベル Top-1 / Top-3 / MRR | 実質精度 (`Mermaid`→`MAR-MAID`) Top-1 / Top-3 / MRR | 外れ曲の順位変化 |
+|---|---|---|---|
+| Improved v1（2段階・単一シフト） | 0.830 (39/47) / 0.872 / 0.860 | 0.894 (42/47) / 0.936 (44/47) / 0.915 | `DESIRE ŌTSUKYŌ=28`, `DESIRE MIKURIYA=9`, `REDZONE=3`, `YOUKAIZONE浦和=2` |
+| **Improved v2（マルチシフト・広域テンポ・`mel+con`統合）** | **0.830 (39/47) / 0.872 / 0.868** | **0.894 (42/47) / 0.936 (44/47) / 0.919** | **`DESIRE ŌTSUKYŌ=6`, `DESIRE MIKURIYA=6`, `REDZONE=2`, `YOUKAIZONE浦和=3`** |
+
+- 22 アレンジ中 **19 アレンジで Top-1 100%**（42/42 リグレッションなし）。
+- タイムライン解析（`--timeline`）により、`YOUKAIZONE浦和` は `00:03.0-00:09.0` で `YOUKAI ZONE.mid (shift=-5, conf=0.123)`、`DESIRE ŌTSUKYŌ ZONE` は `00:12.1-00:18.1` で `DESIRE ZONE.mid (shift=-5)` をピンポイントで 1 位検出できることを確認。
+
 ---
 
-## 4. 実行コマンド（ベンチマーク・推論）
+## 4. 実行コマンド（ベンチマーク・推論・部分/タイムライン解析）
 
 > ローカルで重い計算を回さず試したい場合は、Stage 1 のみの `--no-dtw` モード（高速 FFT のみ）から確認できます。
 
@@ -81,12 +93,18 @@ MIDI メタデータとトラック別クロマの解析により、従来手法
 # 1. 軽量な Stage 1 のみ (DTW なし) で zone_sounds2 を評価
 .venv/bin/python match_improved.py --no-dtw --eval
 
-# 2. フルの 2段階モード (Stage 1 FFT -> Top-12 Track-Weighted DTW) で評価
+# 2. フルの 2段階モード (Stage 1 FFT -> Top-14 Multi-Shift Track-Weighted DTW) で評価
 .venv/bin/python match_improved.py --eval
 
-# 3. 任意: MIDI 特徴量キャッシュを使う場合（指定時のみ .npz を生成）
+# 3. 音声の一部分（例: 12秒〜24秒）だけ切り出して判定
+.venv/bin/python match_improved.py --audio-glob "path/to/audio.mp3" --start 12.0 --end 24.0
+
+# 4. 長尺動画・合作メドレーの区間別タイムライン解析
+.venv/bin/python match_improved.py --audio-glob "path/to/medley.mp3" --timeline --window-sec 6.0 --hop-sec 3.0
+
+# 5. 任意: MIDI 特徴量キャッシュを使う場合（指定時のみ .npz を生成）
 .venv/bin/python match_improved.py --eval --cache-path .midi_cache.npz
 
-# 4. 既存手法 + LOOCV での再比較（track 分類バグ修正反映済み）
+# 6. 既存手法 + LOOCV での再比較（track 分類バグ修正反映済み）
 .venv/bin/python compare_and_fuse.py
 ```

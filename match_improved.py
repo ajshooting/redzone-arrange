@@ -1,4 +1,11 @@
-"""CLI runner for the improved two-stage RED ZONE arrange matcher."""
+"""CLI runner for the improved two-stage RED ZONE arrange matcher.
+
+Supports:
+- Full-clip two-stage identification (or fast ``--no-dtw`` Stage 1 only)
+- Partial-clip analysis via ``--start`` / ``--end`` (seconds)
+- Sliding-window medley timeline segmentation via ``--timeline``
+- Automatic evaluation metrics (Top-1, Top-3, MRR) via ``--eval``
+"""
 
 from __future__ import annotations
 
@@ -22,6 +29,7 @@ from redzone_arrange.features import (
 )
 from redzone_arrange.improved import (
     ImprovedConfig,
+    analyze_timeline,
     load_midi_cache,
     rank_query_improved,
     save_midi_cache,
@@ -51,18 +59,39 @@ def load_or_extract_midis(
     return midi_feats
 
 
+def _fmt_time(sec: float) -> str:
+    m = int(sec // 60)
+    s = sec - m * 60
+    return f"{m:02d}:{s:04.1f}"
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Improved two-stage RED ZONE arrange matcher (track-weighted joint FFT + targeted DTW)"
+        description="Improved two-stage RED ZONE arrange matcher (track-weighted joint FFT + multi-shift DTW)"
     )
     parser.add_argument("--audio-glob", default=None, help="クエリ音声ファイル/ディレクトリ/glob")
     parser.add_argument("--midi-glob", default=DEFAULT_MIDI_GLOB, help="候補MIDIディレクトリ/glob")
     parser.add_argument("--top-n", type=int, default=5, help="クエリごとに表示する上位件数")
-    parser.add_argument("--stage2-topk", type=int, default=12, help="Stage 2 DTW 再ランキング対象の上位件数")
+    parser.add_argument("--stage2-topk", type=int, default=14, help="Stage 2 DTW 再ランキング対象の上位件数")
     parser.add_argument(
         "--no-dtw",
         action="store_true",
         help="Stage 2 DTW をスキップして超軽量な Stage 1 (Joint FFT + 区間投票) のみで推定する",
+    )
+    parser.add_argument("--start", type=float, default=0.0, help="部分解析の開始秒数（デフォルト: 0.0）")
+    parser.add_argument("--end", type=float, default=None, help="部分解析の終了秒数（省略時は末尾まで）")
+    parser.add_argument(
+        "--timeline",
+        action="store_true",
+        help="合作メドレー等の長尺音声に対して時刻区間ごとの推定結果を表示する",
+    )
+    parser.add_argument("--window-sec", type=float, default=6.0, help="タイムライン解析の窓長（秒）")
+    parser.add_argument("--hop-sec", type=float, default=3.0, help="タイムライン解析のホップ幅（秒）")
+    parser.add_argument(
+        "--min-confidence",
+        type=float,
+        default=0.04,
+        help="タイムライン解析で不明区間とみなす信頼度閾値",
     )
     parser.add_argument(
         "--eval",
@@ -89,13 +118,19 @@ def main() -> None:
 
     cfg = ImprovedConfig(
         stage2_topk=0 if args.no_dtw else args.stage2_topk,
-        fuse_w_dtw=0.0 if args.no_dtw else 0.35,
+        fuse_w_dtw=0.0 if args.no_dtw else 0.30,
     )
 
     print(f"MIDI candidates: {len(midi_feats)} (loaded in {t_midi:.2f}s)")
     print(f"Audio queries:   {len(audio_paths)}")
-    print(f"Mode:            {'Stage1-only (fast FFT)' if args.no_dtw else f'Two-stage (FFT -> Top-{cfg.stage2_topk} DTW)'}")
+    if args.timeline:
+        print(f"Mode:            Timeline (window={args.window_sec:.1f}s, hop={args.hop_sec:.1f}s)")
+    elif args.no_dtw:
+        print("Mode:            Stage1-only (fast FFT)")
+    else:
+        print(f"Mode:            Two-stage (FFT -> Top-{cfg.stage2_topk} multi-shift DTW)")
 
+    duration = (args.end - args.start) if (args.end is not None and args.end > args.start) else None
     predictions = {}
     labels: Dict[str, str] = {}
     midi_names = sorted(midi_feats.keys())
@@ -103,8 +138,29 @@ def main() -> None:
     t_q0 = time.perf_counter()
     for ap in audio_paths:
         q_name = os.path.basename(ap)
-        y, _ = librosa.load(ap, sr=SR, mono=True)
+        y, _ = librosa.load(ap, sr=SR, mono=True, offset=max(args.start, 0.0), duration=duration)
         a_feat = extract_audio_improved(y)
+
+        if args.timeline:
+            segments = analyze_timeline(
+                a_feat,
+                midi_feats,
+                cfg=cfg,
+                window_sec=args.window_sec,
+                hop_sec=args.hop_sec,
+                min_confidence=args.min_confidence,
+            )
+            print("\n==================================================")
+            print(f"Timeline: {q_name}")
+            for seg in segments:
+                st = _fmt_time(args.start + seg.start_sec)
+                ed = _fmt_time(args.start + seg.end_sec)
+                print(
+                    f"  {st} - {ed} | {seg.name:26s} "
+                    f"shift={seg.shift:+d} conf={seg.confidence:.3f} sim={seg.similarity:.3f}"
+                )
+            continue
+
         ranked, _ = rank_query_improved(a_feat, midi_feats, cfg=cfg)
         predictions[q_name] = ranked
 
@@ -121,7 +177,7 @@ def main() -> None:
     t_queries = time.perf_counter() - t_q0
     print(f"\nTotal query time: {t_queries:.2f}s ({t_queries / max(len(audio_paths), 1):.2f}s/query)")
 
-    if args.eval and labels:
+    if args.eval and not args.timeline and labels:
         t1, t3, ranks = evaluate_method(predictions, labels)
         mrr = evaluate_mrr(ranks)
         print("\n==== Evaluation Summary ====")
