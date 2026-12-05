@@ -10,6 +10,17 @@
 redzone-arrange/
 ├── README.md                         # プロジェクト概要・クイックスタート
 ├── match_improved.py                 # 【現行主力 CLI】2段階照合・部分解析・タイムライン解析
+├── export_fingerprints.py            # 拡張機能向け軽量バイナリ (RZFP v1) 書き出しツール
+├── extension/                        # Chrome / Brave MV3 サイドパネル拡張機能（Pure JS・ビルド不要）
+│   ├── manifest.json                 # MV3 マニフェスト (sidePanel, tabCapture, activeTab)
+│   ├── background.js                 # アクションクリックでサイドパネル起動・tabCapture ID 取得
+│   ├── sidepanel.{html,css,js}       # サイドパネル UI・タブパススルー録音・マイク切替・レベルメーター
+│   ├── pcm-worklet.js                # AudioWorklet モノラル PCM キャプチャ
+│   ├── worker.js                     # Web Worker（単一パスリサンプリング＋半リアルタイム/最終判定）
+│   ├── dsp.js                        # Pure JS DSP（窓付き sinc リサンプラ・STFT・帯域HPSS・CQTクロマ）
+│   ├── matcher.js                    # Pure JS Improved v3 照合器（共有FFT・ピーク窓・2系統DTW）
+│   ├── icons/icon{16,48,128}.png     # 拡張アイコン
+│   └── data/fingerprints.bin         # 52 曲 uint8 クロマ特徴量バイナリ (488 KB・MIDI 非同梱)
 ├── redzone_arrange/                  # 共通ライブラリパッケージ
 │   ├── __init__.py                   # 公開定数・設定ヘルパ
 │   ├── config.py                     # 定数 (SR/HOP/FPS等)・V3Config・パス自動解決

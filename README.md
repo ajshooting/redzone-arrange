@@ -53,6 +53,26 @@
 
 ---
 
+## Chrome / Brave 拡張機能 (`extension/`)
+
+ビルド不要・Pure JS (ES Modules) + Web Worker で動くサイドパネル型 MV3 拡張機能も同梱しています。MIDI 本体ではなく事前抽出した `uint8` クロマ特徴量（[extension/data/fingerprints.bin](extension/data/fingerprints.bin)・**488 KB**）のみを使用します。
+
+- **精度（Pure JS 移植版・47 曲フル尺実測）**: 実質 **Top-1 91.5% (43/47)** / **Top-3 93.6%** / **MRR 0.935**
+- **速度（48 kHz・6 秒録音実測）**: DSP `77 ms`、半リアルタイム更新 `88 ms`、最終 DTW `310 ms`
+
+### 導入手順（Brave / Chrome）
+1. `brave://extensions`（または `chrome://extensions`）を開き、右上の **デベロッパーモード** を ON にする
+2. **「パッケージ化されていない拡張機能を読み込む」** をクリックし、このリポジトリ内の `extension/` フォルダを選択する
+3. YouTube などの動画タブを開いた状態でツールバーの **RED ZONE** アイコンをクリックするとサイドパネルが開きます
+4. **「6秒録音して判定」**（`6秒 / 10秒 / 15秒 / 連続`、`タブ音声 / マイク` 切替可）を押すと、タブの再生音をミュートせず録音しながら半リアルタイムで候補が更新されます
+
+### 特徴量バイナリの再生成（MIDI 追加時）
+```bash
+.venv/bin/python export_fingerprints.py
+```
+
+---
+
 ## ドキュメント
 
 - [docs/IMPROVEMENT_DESIGN.md](docs/IMPROVEMENT_DESIGN.md) — 設計方針、MIDI 構造解析の知見、処理パイプライン図、7 曲・47 曲ベンチマーク推移、失敗原因分析、今後の展望

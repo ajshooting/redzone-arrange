@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>RED ZONE Arrange Identifier</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="header">
+        <h1 class="wordmark">RED ZONE</h1>
+        <span id="dbStatus" class="status-text">読み込み中...</span>
+      </header>
+
+      <section class="capture-stage" aria-label="録音コントロール">
+        <div class="meter-box">
+          <canvas id="meterCanvas" class="meter-canvas" width="320" height="68" aria-hidden="true"></canvas>
+          <div class="meter-overlay">
+            <span id="stateLabel" class="state-label">待機中</span>
+            <span id="timerLabel" class="timer-label">0.0 / 6.0s</span>
+          </div>
+          <div class="progress-track" aria-hidden="true">
+            <div id="progressFill" class="progress-fill"></div>
+          </div>
+        </div>
+
+        <div class="controls-grid">
+          <div class="control-row">
+            <span class="control-label">入力</span>
+            <div class="segmented" role="radiogroup" aria-label="音声入力ソース">
+              <button type="button" class="seg-btn is-active" data-source="tab" aria-checked="true" role="radio">
+                タブ音声
+              </button>
+              <button type="button" class="seg-btn" data-source="picker" aria-checked="false" role="radio">
+                タブ選択
+              </button>
+              <button type="button" class="seg-btn" data-source="mic" aria-checked="false" role="radio">
+                マイク
+              </button>
+            </div>
+          </div>
+
+          <div class="control-row">
+            <span class="control-label">時間</span>
+            <div class="segmented" role="radiogroup" aria-label="録音時間">
+              <button type="button" class="seg-btn is-active" data-duration="6" aria-checked="true" role="radio">
+                6秒
+              </button>
+              <button type="button" class="seg-btn" data-duration="10" aria-checked="false" role="radio">
+                10秒
+              </button>
+              <button type="button" class="seg-btn" data-duration="15" aria-checked="false" role="radio">
+                15秒
+              </button>
+              <button type="button" class="seg-btn" data-duration="0" aria-checked="false" role="radio">
+                連続
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <button id="recordBtn" type="button" class="cta-btn" disabled>
+          <span class="cta-dot" aria-hidden="true"></span>
+          <span id="recordBtnText">6秒録音して判定</span>
+        </button>
+
+        <p id="feedbackMsg" class="feedback-msg" role="alert" hidden></p>
+      </section>
+
+      <section class="results-section" aria-label="判定結果">
+        <div class="results-head">
+          <h2 class="section-title">候補ランキング</h2>
+          <span id="resultPhase" class="result-phase"></span>
+        </div>
+
+        <ol id="resultsList" class="results-list">
+          <li class="empty-state">
+            再生中のタブで録音ボタンを押すと、録音中から候補を半リアルタイム表示します。
+          </li>
+        </ol>
+      </section>
+
+      <footer class="footer">
+        <span id="telemetryText" class="telemetry-text">22.05 kHz 基準 · ローカル信号処理</span>
+      </footer>
+    </div>
+
+    <script type="module" src="sidepanel.js"></script>
+  </body>
+</html>
