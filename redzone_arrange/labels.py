@@ -87,7 +87,9 @@ def infer_label(audio_name: str, midi_names: Sequence[str]) -> Optional[str]:
             if q is not None and (best_q is None or q > best_q):
                 best_q = q
         if best_q is not None:
-            matches.append((best_q, len(normalize_text(os.path.splitext(midi)[0])), midi))
+            # On equal match quality, prefer the shorter/more exact MIDI stem
+            # (e.g. "RED ZONE.mid" over "RED ZONE SHRINE.mid" when title is "REDZONE").
+            matches.append((best_q, -len(normalize_text(os.path.splitext(midi)[0])), midi))
 
     if not matches:
         return None

@@ -95,6 +95,7 @@ class TestCoreRefactoring(unittest.TestCase):
             "MORIYA ZONE.mid",
             "PRISTINE ZONE.mid",
             "QMA ZONE.mid",
+            "RED ZONE SHRINE.mid",
             "RED ZONE.mid",
             "SECOND ZONE.mid",
             "TEI ZONE.mid",
@@ -113,6 +114,9 @@ class TestCoreRefactoring(unittest.TestCase):
             "Unknown Title [xxYOUxxQMA1].mp3": None,
             # Edge case: "COLORED" must not match "RED ZONE.mid"
             "COLORED SKY [abcdefghijk].mp3": None,
+            # Edge case: "REDZONE" must prefer exact "RED ZONE.mid" over "RED ZONE SHRINE.mid"
+            "REDZONE [edKLo-4fCZk].mp3": "RED ZONE.mid",
+            "RED ZONE SHRINE [abcdefghijk].mp3": "RED ZONE SHRINE.mid",
         }
         for audio_name, expected in cases.items():
             with self.subTest(audio_name=audio_name):
