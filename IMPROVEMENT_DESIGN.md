@@ -78,7 +78,8 @@ YouTube プレイリスト＋主要不足アレンジ検索により 47 曲（22
 | バージョン | 自動ラベル Top-1 / Top-3 / MRR | 実質精度 (`Mermaid`→`MAR-MAID`) Top-1 / Top-3 / MRR | 外れ曲の順位変化 |
 |---|---|---|---|
 | Improved v1（2段階・単一シフト） | 0.830 (39/47) / 0.872 / 0.860 | 0.894 (42/47) / 0.936 (44/47) / 0.915 | `DESIRE ŌTSUKYŌ=28`, `DESIRE MIKURIYA=9`, `REDZONE=3`, `YOUKAIZONE浦和=2` |
-| **Improved v2（マルチシフト・広域テンポ・`mel+con`統合）** | **0.830 (39/47) / 0.872 / 0.868** | **0.894 (42/47) / 0.936 (44/47) / 0.919** | **`DESIRE ŌTSUKYŌ=6`, `DESIRE MIKURIYA=6`, `REDZONE=2`, `YOUKAIZONE浦和=3`** |
+| Improved v2（マルチシフト・広域テンポ・`mel+con`統合） | 0.830 (39/47) / 0.872 / 0.868 | 0.894 (42/47) / 0.936 (44/47) / 0.919 | `DESIRE ŌTSUKYŌ=6`, `DESIRE MIKURIYA=6`, `REDZONE=2`, `YOUKAIZONE浦和=3` |
+| **Improved v3（＋ピーク窓超過集約＋Stage 2 局所コントラスト DTW）** | **0.830 (39/47) / 0.894 (42/47) / 0.874** | **0.894 (42/47) / 0.957 (45/47) / 0.926** | **`DESIRE ŌTSUKYŌ=3`, `YOUKAIZONE浦和=2`, `REDZONE=2`, `DESIRE MIKURIYA=7`** |
 
 - 22 アレンジ中 **19 アレンジで Top-1 100%**（42/42 リグレッションなし）。
 - タイムライン解析（`--timeline`）により、`YOUKAIZONE浦和` は `00:03.0-00:09.0` で `YOUKAI ZONE.mid (shift=-5, conf=0.123)`、`DESIRE ŌTSUKYŌ ZONE` は `00:12.1-00:18.1` で `DESIRE ZONE.mid (shift=-5)` をピンポイントで 1 位検出できることを確認。
