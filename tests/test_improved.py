@@ -186,14 +186,30 @@ class TestImprovedMatcher(unittest.TestCase):
             # At most 3 candidates * 3 local shifts = 9 DTW calls (vs 6 * 7 = 42 in brute-force)
             self.assertLessEqual(mock_dtw.call_count, 9)
 
-    def test_robust_zscore_resists_single_outlier(self) -> None:
+    def test_robust_zscore_resists_single_outlier_and_preserves_good_tail(self) -> None:
         # 5 normal candidates + 1 extreme outlier
         scores = {"A": 0.10, "B": 0.12, "C": 0.14, "D": 0.15, "E": 0.16, "OUTLIER": 100.0}
         z = robust_zscore(scores, higher_is_better=False)
         self.assertLess(z["A"], z["B"])
-        # Outlier is clipped at +3.0 instead of crushing A..E margins
+        # Bad outlier is clipped at +3.0
         self.assertAlmostEqual(z["OUTLIER"], 3.0)
-        self.assertGreater(z["B"] - z["A"], 0.01)
+        self.assertGreater(z["B"] - z["A"], 0.5)
+
+        # Two strong winners well beyond -3 sigma must NOT tie artificially!
+        winners = {"BEST": 0.90, "SECOND": 0.75, "C": 0.50, "D": 0.49, "E": 0.48, "F": 0.47, "G": 0.46}
+        zw = robust_zscore(winners, higher_is_better=True)
+        self.assertLess(zw["BEST"], zw["SECOND"])
+
+    def test_subseq_dtw_score_handles_silent_zero_frames(self) -> None:
+        from redzone_arrange.matching import subseq_dtw_score
+
+        rng = np.random.default_rng(9)
+        a = normalize_framewise(rng.random((12, 40)))
+        m = a.copy()
+        m[:, -1] = 0.0  # trailing silent frame
+        sc = subseq_dtw_score(a, m, shift=0)
+        self.assertTrue(np.isfinite(sc))
+        self.assertLess(sc, 0.1)
 
     def test_real_midi_shared_backing_separation(self) -> None:
         """Pure MIDI check (no audio): verify improved features separate ILLUSION vs LUNATE."""

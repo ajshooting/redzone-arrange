@@ -43,8 +43,8 @@ class ImprovedConfig:
     # Blend between full aligned loop and top-3-of-4 robust segment mean
     segment_robust_weight: float = 0.35
     n_segments: int = 4
-    # Search space
-    shifts: Tuple[int, ...] = SHIFT_RANGE
+    # Search space (full 12 semitones in Stage 1 FFT handles >=4 semitone transpositions)
+    shifts: Tuple[int, ...] = (-6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5)
     rates: Tuple[float, ...] = (0.92, 0.96, 1.00, 1.04, 1.08)
     window_rates: Tuple[float, ...] = (0.96, 1.00, 1.04)
     # Stage 1b: multi-window audio voting
@@ -334,16 +334,17 @@ def window_vote_scores(
 def robust_zscore(
     scores: Dict[str, float],
     higher_is_better: bool = False,
-    clip_val: float = 3.0,
+    clip_bad: float = 3.0,
 ) -> Dict[str, float]:
-    """Convert raw scores into lower-is-better clipped robust Z-scores.
+    """Convert raw scores into lower-is-better robust Z-scores.
 
-    Uses median and MAD (falling back to std) so a single extreme outlier score
-    cannot squash the relative margins of the remaining candidates.
+    Uses median and MAD (falling back to std) and clips ONLY the bad outlier tail
+    (``+clip_bad``) so winning candidates in the good tail (negative Z) retain
+    full resolution and never tie artificially.
     """
     finite_vals = np.array([v for v in scores.values() if np.isfinite(v)], dtype=np.float64)
     if finite_vals.size == 0:
-        return {k: clip_val for k in scores.keys()}
+        return {k: clip_bad for k in scores.keys()}
 
     med = float(np.median(finite_vals))
     mad = float(np.median(np.abs(finite_vals - med))) * 1.4826
@@ -353,10 +354,10 @@ def robust_zscore(
     out: Dict[str, float] = {}
     for k, v in scores.items():
         if not np.isfinite(v):
-            out[k] = clip_val
+            out[k] = clip_bad
             continue
         z = (med - v) / scale if higher_is_better else (v - med) / scale
-        out[k] = float(np.clip(z, -clip_val, clip_val))
+        out[k] = float(min(z, clip_bad))
     return out
 
 
@@ -411,11 +412,12 @@ def rank_query_improved(
     if cfg.fuse_w_dtw > 0.0 and shortlist:
         for name in shortlist:
             center = stage1_shifts[name]
-            local_shifts = [
-                center + d
-                for d in range(-cfg.stage2_shift_radius, cfg.stage2_shift_radius + 1)
-                if (center + d) in allowed_shifts
-            ]
+            local_shifts = []
+            for d in range(-cfg.stage2_shift_radius, cfg.stage2_shift_radius + 1):
+                # Wrap cleanly into [-6, +5] semitones
+                s_wrapped = ((center + d + 6) % 12) - 6
+                if s_wrapped in allowed_shifts and s_wrapped not in local_shifts:
+                    local_shifts.append(s_wrapped)
             if not local_shifts:
                 local_shifts = [center]
 

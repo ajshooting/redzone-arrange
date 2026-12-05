@@ -38,18 +38,29 @@ def subseq_dtw_score(
     chroma_midi: np.ndarray,
     shift: int,
 ) -> float:
-    """Compute normalized cosine subsequence-DTW distance for a fixed pitch shift."""
+    """Compute normalized cosine subsequence-DTW distance for a fixed pitch shift.
+
+    Uses an explicit L2-normalized cosine cost matrix ``C = 1 - X^T Y`` so
+    occasional silent (all-zero) MIDI frames yield distance 1.0 instead of NaN.
+    """
     shifted = np.roll(chroma_midi, shift % 12, axis=0)
     if chroma_audio.shape[1] <= shifted.shape[1]:
         x, y = chroma_audio, shifted
     else:
         x, y = shifted, chroma_audio
 
+    x_clean = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
+    y_clean = np.nan_to_num(y, nan=0.0, posinf=0.0, neginf=0.0)
+    x_norm = np.linalg.norm(x_clean, axis=0, keepdims=True)
+    y_norm = np.linalg.norm(y_clean, axis=0, keepdims=True)
+    x_u = np.divide(x_clean, x_norm, out=np.zeros_like(x_clean, dtype=np.float64), where=x_norm > 1e-8)
+    y_u = np.divide(y_clean, y_norm, out=np.zeros_like(y_clean, dtype=np.float64), where=y_norm > 1e-8)
+
+    cost = np.clip(1.0 - (x_u.T @ y_u), 0.0, 2.0)
+
     try:
         d, wp = librosa.sequence.dtw(
-            X=x,
-            Y=y,
-            metric="cosine",
+            C=cost,
             subseq=True,
             step_sizes_sigma=np.array([[1, 1], [1, 2], [2, 1]]),
             weights_add=np.array([0.0, 0.1, 0.1]),

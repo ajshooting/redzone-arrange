@@ -403,7 +403,7 @@ def extract_midi_improved(
         return None
 
     end_time = pm.get_end_time()
-    n_frames = int(np.ceil(end_time * fs))
+    n_frames = int(np.floor(end_time * fs))
     if n_frames < 16:
         return None
     times = np.arange(n_frames, dtype=np.float64) / fs
