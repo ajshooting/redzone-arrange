@@ -9,8 +9,10 @@
 
 import { TARGET_SR, extractAudioFeaturesJS, resampleToTarget } from "../extension/dsp.js";
 import {
+  DEFAULT_CONFIG,
   applyPiecewiseShift,
   compressShiftPath,
+  computeHubnessPenalties,
   matchFinal,
   matchPartial,
   parseFingerprints,
@@ -157,3 +159,17 @@ for (let p = 0; p < 12; p++) {
 assert(maxDiff < 1e-6, `applyPiecewiseShift maxDiff=${maxDiff}`);
 assert(JSON.stringify(compressShiftPath([0, 0, 2, 2, 4])) === JSON.stringify([0, 2, 4]), "compressShiftPath failed");
 print(`PASS: 3-modulation 6s JS recovery (${modTarget.name}, path=${JSON.stringify(modFinal[0].shiftPath)}, conf=${modFinal[0].confidence}%)`);
+
+// 6. One-sided hubness & template-length calibration metadata check
+const { penJoint, penMc } = computeHubnessPenalties(db.tracks, DEFAULT_CONFIG);
+const hinaIdx = db.tracks.findIndex((t) => t.name === "HINA ZONE");
+const redIdx = db.tracks.findIndex((t) => t.name === "RED ZONE");
+const petanIdx = db.tracks.findIndex((t) => t.name === "PETAN ZONE");
+assert(hinaIdx >= 0 && redIdx >= 0 && petanIdx >= 0, "expected HINA/RED/PETAN in fingerprints");
+assert(db.tracks[hinaIdx].arpOverlap > 0.38, `expected HINA arpOverlap > 0.38, got ${db.tracks[hinaIdx].arpOverlap}`);
+assert(penMc[hinaIdx] > 0.05 && penMc[redIdx] < 0.01, `expected HINA hubness penalty > 0.05 & RED < 0.01, got ${penMc[hinaIdx]} vs ${penMc[redIdx]}`);
+assert(penMc[petanIdx] >= 0.015, `expected 24s PETAN length penalty >= 0.015, got ${penMc[petanIdx]}`);
+for (let i = 0; i < db.tracks.length; i++) {
+  assert(penJoint[i] >= 0 && penMc[i] >= 0, "hubness penalty must be non-negative");
+}
+print(`PASS: one-sided hubness calibration (HINA penMc=${penMc[hinaIdx].toFixed(3)}, RED=${penMc[redIdx].toFixed(3)}, PETAN=${penMc[petanIdx].toFixed(3)})`);

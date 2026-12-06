@@ -28,6 +28,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   viterbiBlockFrames: 32,
   viterbiMinBlocks: 3,
   viterbiMaxBlocks: 8,
+  hubnessArpWeight: 0.80,
+  hubnessLengthWeight: 0.02,
   shifts: ALL_SHIFTS,
   rates: [0.88, 0.92, 0.96, 1.0, 1.04, 1.08, 1.12],
   partialRates: [0.94, 1.0, 1.06],
@@ -140,6 +142,7 @@ export function parseFingerprints(buffer) {
       name: meta.name,
       filename: meta.filename,
       frames,
+      arpOverlap: typeof meta.arpOverlap === "number" ? meta.arpOverlap : 0.0,
       weighted: normalizeFramewise(weighted, frames),
       melody: normalizeFramewise(melody, frames),
       contrast: normalizeFramewise(contrast, frames),
@@ -886,7 +889,67 @@ function sliceAudioFeat(audioFeat, st, ed) {
   };
 }
 
-function windowVoteAndPeak(audioFeat, tracks, cfg) {
+function percentileLinear(sortedVals, q) {
+  const n = sortedVals.length;
+  if (n === 0) return 0.0;
+  if (n === 1) return sortedVals[0];
+  const pos = (q / 100.0) * (n - 1);
+  const lo = Math.floor(pos);
+  const hi = Math.min(n - 1, lo + 1);
+  const frac = pos - lo;
+  return sortedVals[lo] * (1.0 - frac) + sortedVals[hi] * frac;
+}
+
+/**
+ * One-sided pure-MIDI hubness & template-length calibration (mirrors Python `compute_hubness_penalties`).
+ * Trims extreme arpeggio-overlapping melodies (e.g. HINA/CHINESETEA/NATSU/KAGIYAMA) and 2x-length
+ * templates (24s PETAN/RED ZONE SHRINE) without adding any bonus to low-overlap tracks.
+ */
+export function computeHubnessPenalties(tracks, cfg) {
+  const n = tracks.length;
+  const penJoint = new Float64Array(n);
+  const penMc = new Float64Array(n);
+  if (n < 4) return { penJoint, penMc };
+
+  const wMcFrac = (cfg.wMel + cfg.wContrast) / Math.max(cfg.wAll + cfg.wMel + cfg.wContrast, 1e-8);
+  const arpWeight = cfg.hubnessArpWeight ?? 0.80;
+  const lenWeight = cfg.hubnessLengthWeight ?? 0.02;
+
+  if (arpWeight > 0.0) {
+    const ovs = [];
+    for (let i = 0; i < n; i++) {
+      if ((tracks[i].arpOverlap || 0.0) > 0.0) ovs.push(tracks[i].arpOverlap);
+    }
+    if (ovs.length >= 4) {
+      ovs.sort((a, b) => a - b);
+      const q75 = percentileLinear(ovs, 75);
+      for (let i = 0; i < n; i++) {
+        const ex = Math.max(0.0, (tracks[i].arpOverlap || 0.0) - q75);
+        if (ex > 0.0) {
+          penMc[i] += arpWeight * ex;
+          penJoint[i] += wMcFrac * arpWeight * ex;
+        }
+      }
+    }
+  }
+
+  if (lenWeight > 0.0) {
+    const lens = tracks.map((t) => t.frames).sort((a, b) => a - b);
+    const medLen = Math.max(percentileLinear(lens, 50), 1.0);
+    for (let i = 0; i < n; i++) {
+      const exLen = Math.max(0.0, Math.log2(tracks[i].frames / medLen));
+      if (exLen > 0.0) {
+        const pLen = lenWeight * exLen;
+        penMc[i] += pLen;
+        penJoint[i] += pLen;
+      }
+    }
+  }
+
+  return { penJoint, penMc };
+}
+
+function windowVoteAndPeak(audioFeat, tracks, cfg, penJoint, penMc) {
   const winFrames = Math.max(16, Math.round(cfg.windowSec * POOLED_FPS));
   const hopFrames = Math.max(8, Math.round(cfg.windowHopSec * POOLED_FPS));
   const totalFrames = audioFeat.frames;
@@ -926,7 +989,7 @@ function windowVoteAndPeak(audioFeat, tracks, cfg) {
     const scored = [];
     for (let i = 0; i < nTracks; i++) {
       const res = jointCorrDetails(wf, tracks[i], cfg, cfg.windowRates, false, winFftCache, 3);
-      const sim = 0.65 * res.jointScore + 0.35 * res.melConScore;
+      const sim = 0.65 * (res.jointScore - penJoint[i]) + 0.35 * (res.melConScore - penMc[i]);
       scored.push([i, sim]);
     }
     scored.sort((a, b) => b[1] - a[1]);
@@ -1129,11 +1192,16 @@ function attachConfidence(ranked) {
     return e;
   });
 
+  // Scale by both Z-score separation and calibrated raw similarity so silence,
+  // noise, or arpeggio-only backing (similarity ~0.35-0.38 after No-Arp) stays low-confidence.
   const absStrength = Math.max(0.0, Math.min(1.0, (-best - 0.8) / 3.2));
+  const bestSim = Number.isFinite(topSlice[0].similarity) ? topSlice[0].similarity : 0.0;
+  const simGate = Math.max(0.25, Math.min(1.0, (bestSim - 0.30) / 0.16));
+  const strength = absStrength * simGate;
 
   return ranked.map((r, i) => {
     const rel = i < exps.length && denom > 0 ? exps[i] / denom : 0.0;
-    const confidence = Math.round(Math.max(0, Math.min(99, rel * (0.35 + 0.65 * absStrength) * 100)));
+    const confidence = Math.round(Math.max(0, Math.min(99, rel * (0.35 + 0.65 * strength) * 100)));
     return { ...r, confidence };
   });
 }
@@ -1145,6 +1213,7 @@ function attachConfidence(ranked) {
 export function matchPartial(audioFeat, db, cfg = DEFAULT_CONFIG) {
   const tracks = db.tracks;
   const n = tracks.length;
+  const { penJoint, penMc } = computeHubnessPenalties(tracks, cfg);
   const jointRaw = new Float64Array(n);
   const mcRaw = new Float64Array(n);
   const details = new Array(n);
@@ -1161,8 +1230,8 @@ export function matchPartial(audioFeat, db, cfg = DEFAULT_CONFIG) {
       4
     );
     details[i] = res;
-    jointRaw[i] = res.jointScore;
-    mcRaw[i] = res.melConScore;
+    jointRaw[i] = res.jointScore - penJoint[i];
+    mcRaw[i] = res.melConScore - penMc[i];
   }
 
   const zJoint = robustZScoreArray(jointRaw, true);
@@ -1196,6 +1265,7 @@ export function matchFinal(audioFeat, db, cfg = DEFAULT_CONFIG) {
   if (n === 0) return [];
 
   // Stage 1: Full-rate grid All-Lag Block-Viterbi joint + mel+con alignment
+  const { penJoint, penMc } = computeHubnessPenalties(tracks, cfg);
   const jointRaw = new Float64Array(n);
   const mcRaw = new Float64Array(n);
   const details = new Array(n);
@@ -1204,8 +1274,8 @@ export function matchFinal(audioFeat, db, cfg = DEFAULT_CONFIG) {
   for (let i = 0; i < n; i++) {
     const res = jointCorrDetails(audioFeat, tracks[i], cfg, cfg.rates, true, audioFftCache);
     details[i] = res;
-    jointRaw[i] = res.jointScore;
-    mcRaw[i] = res.melConScore;
+    jointRaw[i] = res.jointScore - penJoint[i];
+    mcRaw[i] = res.melConScore - penMc[i];
   }
 
   // Stage 1b: Multi-window RRF + peak-window excess (skipped cleanly if clip <= 1 window)
@@ -1216,7 +1286,7 @@ export function matchFinal(audioFeat, db, cfg = DEFAULT_CONFIG) {
   let zWin;
   let zPeak;
   if (useMultiWin) {
-    const { votes, peakExcess } = windowVoteAndPeak(audioFeat, tracks, cfg);
+    const { votes, peakExcess } = windowVoteAndPeak(audioFeat, tracks, cfg, penJoint, penMc);
     zWin = robustZScoreArray(votes, true);
     zPeak = robustZScoreArray(peakExcess, true);
   } else {

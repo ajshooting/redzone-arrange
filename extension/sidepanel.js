@@ -91,7 +91,11 @@ worker.onmessage = (event) => {
       return;
     }
     hideFeedback();
-    resultPhaseEl.textContent = `確定 (${msg.durationSec.toFixed(1)}s)`;
+    const topConf = msg.top5 && msg.top5[0] ? msg.top5[0].confidence : 0;
+    resultPhaseEl.textContent =
+      topConf < 22
+        ? `確定・低確度 (${msg.durationSec.toFixed(1)}s)`
+        : `確定 (${msg.durationSec.toFixed(1)}s)`;
     resultPhaseEl.classList.add("is-final");
     renderResults(msg.top5, true);
     updateTelemetry(msg);
