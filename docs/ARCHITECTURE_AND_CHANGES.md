@@ -20,7 +20,7 @@ redzone-arrange/
 │   ├── dsp.js                        # Pure JS DSP（窓付き sinc リサンプラ・STFT・帯域HPSS・CQTクロマ）
 │   ├── matcher.js                    # Pure JS Improved v4 照合器（All-Lag Block-Viterbi・2-for-1 FFT・復調DTW）
 │   ├── icons/icon{16,48,128}.png     # 拡張アイコン
-│   └── data/fingerprints.bin         # 52 曲 uint8 クロマ特徴量バイナリ (488 KB・MIDI 非同梱)
+│   └── data/fingerprints.bin         # 52 曲 uint8 クロマ特徴量バイナリ (489 KB・MIDI 非同梱・arpOverlap メタデータ付)
 ├── redzone_arrange/                  # 共通ライブラリパッケージ
 │   ├── __init__.py                   # 公開定数・設定ヘルパ
 │   ├── config.py                     # 定数 (SR/HOP/FPS等)・V3Config・パス自動解決
@@ -29,10 +29,10 @@ redzone-arrange/
 │   ├── matching.py                   # 共有1D-FFT相互相関・無音耐性DTW・V3ランキング
 │   ├── fusion.py                     # 線形融合・RRF・正規化済み動的ゲート融合
 │   └── improved.py                   # All-Lag Block-Viterbi 転調追跡＋マルチシフト復調2系統DTW・ピーク窓集約・タイムライン解析
-├── tests/                            # 軽量ユニットテスト（Python 19件・JS 5件・音声I/O不要）
+├── tests/                            # 軽量ユニットテスト（Python 20件・JS 6件・音声I/O不要）
 │   ├── test_core.py                  # リファクタリング基盤・FFT厳密一致・ラベル・融合・LOOCV検証
-│   ├── test_improved.py              # 役割分類・局所コントラスト・All-Lag Block-Viterbi 3回転調復元・タイムライン検証
-│   └── test_extension_js.mjs         # Pure JS リサンプラ (5 SR)・RZFP 読込・DTW無音耐性・6秒3回転調復元 (jsc 実行)
+│   ├── test_improved.py              # 役割分類・局所コントラスト・All-Lag Block-Viterbi 3回転調復元・片側ハブ校正検証
+│   └── test_extension_js.mjs         # Pure JS リサンプラ (5 SR)・RZFP 読込・DTW無音耐性・3回転調・ハブ校正検証 (jsc 実行)
 ├── docs/                             # ドキュメント群
 │   ├── IMPROVEMENT_DESIGN.md         # 設計方針・アルゴリズム詳細・47曲ベンチマーク・失敗分析
 │   ├── ARCHITECTURE_AND_CHANGES.md   # 本ドキュメント（モジュール構成＆修正履歴）
@@ -89,13 +89,14 @@ redzone-arrange/
 6. `4b5dd4e`〜`f104b0f`: ピーク窓超過集約＋Stage 2 局所コントラスト DTW を追加（47 曲で実質 Top-3 `93.6% → 95.7%`、MRR `0.919 → 0.926`）
 7. `289ad52`: ドキュメント群を `docs/` へ整理し、`README.md` / `docs/IMPROVEMENT_DESIGN.md` / `docs/ARCHITECTURE_AND_CHANGES.md` を整備
 8. `4895486`〜`69e3bd1`: 488 KB `RZFP v1` バイナリ書き出し (`export_fingerprints.py`)、Pure JS DSP＋照合器 (`extension/{dsp,matcher}.js`)、MV3 サイドパネル拡張機能（`activeTab` 連携・タブパススルー録音・タブ選択フォールバック・マイク・半リアルタイム更新）を実装
-9. Improved v4: Python・Pure JS 双方へ **All-Lag Block-Viterbi 転調追跡**・**Stage 2 復調 DTW**・**高確度転調表示フィルタ (`mod_gain >= 0.05`, `emit >= 0.35`)** を導入（47 曲実測 Top-1 `89.4% → 93.6%`・MRR `0.954` / JS 47 曲 `93.6%`・MRR `0.953`、6 秒 2 回転調 Top-1 `12.5% → 68.8%`、16 秒 3 回転調 `68.8% → 87.5%`）
+9. `2960ce6`〜`2f74640` (Improved v4): Python・Pure JS 双方へ **All-Lag Block-Viterbi 転調追跡**・**Stage 2 復調 DTW**・**高確度転調表示フィルタ (`mod_gain >= 0.05`, `emit >= 0.35`)** を導入（47 曲実測 Top-1 `89.4% → 93.6%`・MRR `0.954` / JS 47 曲 `93.6%`・MRR `0.953`、6 秒 2 回転調 Top-1 `12.5% → 68.8%`、16 秒 3 回転調 `68.8% → 87.5%`）
+10. Improved v4.1〜v4.2 (MIDI アルペジオ除外 `55/25/0/20` ＋ 片側ハブ性・テンプレート長校正 ＋ 拡張低類似度ガード): 各 MIDI 単体の Track 0 メロディ対 Track 2 アルペジオ重複度 (`arpeggio_overlap`) と 24 秒長尺テンプレートの `log2` 尺超過を片側校正し、照合テンプレートから共通アルペジオを除外。Python 47 曲 **Top-1 `97.9% (46/47)`**・**MRR `0.981`**（21/22 アレンジ 100%）、Pure JS 47 曲 **Top-1 `93.6% (44/47)`**・**Top-3 `97.9% (46/47)`**・**MRR `0.952`**（`HINA`/`PETAN` 誤検出 **0 件**、RED アルペジオ単体生類似度 `0.484 → 0.376`）を達成
 
 ---
 
 ## 4. テスト方針
 
-重い音声デコードや全曲ベンチマークを回さずにコアロジックの健全性を即座に確認できるよう、Python 標準ライブラリ `unittest`（19 件・約 0.9 秒）と macOS 組み込み `jsc` 向けの Pure JS テスト（5 件）を整備しています。
+重い音声デコードや全曲ベンチマークを回さずにコアロジックの健全性を即座に確認できるよう、Python 標準ライブラリ `unittest`（20 件・約 0.8 秒）と macOS 組み込み `jsc` 向けの Pure JS テスト（6 件）を整備しています。
 
 ```bash
 .venv/bin/python -B -m unittest discover -s tests -v

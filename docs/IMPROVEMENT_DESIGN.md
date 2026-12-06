@@ -69,7 +69,7 @@ flowchart TD
 
     M["候補 MIDI 52曲 (または 488KB RZFP)"] --> M1["役割自動分類: melody/chord/arpeggio/bass"]
     M1 --> M2["条件付き先頭1小節トリム"]
-    M2 --> M3["個別正規化＋重み付けクロマ (0.45/0.25/0.15/0.15)"]
+    M2 --> M3["個別正規化＋非アルペジオ重み付けクロマ (0.55/0.25/0.00/0.20)"]
     M2 --> M4["Track 0 メロディ & 局所コントラスト"]
 
     C1 & C2 & C3 & M3 & M4 --> S1["Stage 1: 周波数領域融合 ＋ 全ラグ All-Lag Block-Viterbi DP<br/>約1.5sブロック × 全12半音 (-6..+5) × 全時間ラグ L0 を同時追跡<br/>joint + mel+con 並走 ＋ 経路内上位(K-1)/K ロバスト検証"]
@@ -82,8 +82,8 @@ flowchart TD
 ### 各コンポーネントの狙い
 1. **音響特徴ベースのトラック役割分類 (`classify_midi_tracks`)**
    - 音高中央値・ノート密度・同時発音率から 4 役割を分類（`ZONES_midi/` 52/52 曲で 100% 正分類、トラック順不同でも動作）。既存 V3 の `select_melody_instrument()` にも適用済み。
-2. **トラック別正規化＋役割重み付けクロマ (`build_track_weighted_chroma`)**
-   - 各トラックを個別に L2 正規化してから `melody=0.45, chord=0.25, arpeggio=0.15, bass=0.15` で合成。
+2. **トラック別正規化＋アルペジオ除外重み付けクロマ (`build_track_weighted_chroma`)**
+   - 各トラックを個別に L2 正規化してから **`melody=0.55, chord=0.25, arpeggio=0.00, bass=0.20`** で合成。10 曲以上で共通の 16 分アルペジオを照合テンプレートから外すことで、アルペジオ単体再生時の生類似度を `0.484 → 0.376`（-22%）まで落としつつ、実音声の精度も向上（Track 2 アルペジオ自体はハブ性メタデータ `arpeggio_overlap` 算出のみに使用）。
 3. **局所コントラスト（和音・フォルマント抑制）メロディクロマ (`local_contrast_chroma`)**
    - 音声側メロディ CQT を Track 0 実音域の `G3..G6` に合わせ、約 1.5 秒の時間移動平均を差し引いて ReLU＋正規化。持続和音・ベース・音MADキャラ声の定常 EQ 偏りを抑え、速い旋律遷移を強調。
 4. **周波数領域融合＋全ラグ一括 All-Lag Block-Viterbi DP (`block_corr_joint_and_mc` / `viterbi_all_lags`)**
@@ -96,9 +96,12 @@ flowchart TD
 6. **2 段階絞り込み Top-14 マルチシフト＋復調 2 系統 DTW (`rank_query_improved` / `apply_piecewise_shift`)**
    - Stage 2 は上位 14 曲のみを対象に、`[joint_shift ± 1] ∪ {mel_con_shift, all_shift}` で 2 系統 DTW を実行。さらに Viterbi が途中転調を検出した候補については、復元したシフト経路に従って各ブロックを逆シフト（復調）した系列でも DTW を評価し、転調による Stage 2 悪化を防止。
    - コスト行列 `C = 1 - X^T Y` を明示構築して MIDI 末尾の無音フレームによる `NaN → inf` を防止。
-7. **片側クリップ MAD ロバスト Z スコア融合 (`robust_zscore`)**
+7. **片側ハブ性・テンプレート長校正 (`compute_hubness_penalties` / `arpeggio_overlap`)**
+   - 52 曲の MIDI 構造解析により、① Track 0 メロディが自曲の Track 2 アルペジオと高率で重複する曲（`HINA ZONE` `0.413`, `SOUTHERN` `0.412`, `CHINESETEA` `0.387`, `NATSU` `0.378`, `KAGIYAMA` `0.374`）がアルペジオ単体でもメロディ加点を得て 1 位を奪う問題（`HINA` は他曲アルペジオの 40% を奪取）、および ② 24 秒級の 2 倍長 MIDI（`PETAN` / `RED ZONE SHRINE` / `YORU`）が短尺音声に対して 3 倍多い時間ラグを探索できる多重検定バイアスを特定。
+   - 各 MIDI の `arpeggio_overlap`（O(1)・MIDI 単体で完結、音声ラベル不使用）の 75 パーセンタイル超過分と、中央値尺に対する `log2` 超過分だけを**片側（罰則方向のみ・低重複曲への過剰加点なし）**で差し引くことで、実曲 `HINA CHISATO`（1位・確度97%）を傷つけずに誤検出ハブ偏りを解消。
+8. **片側クリップ MAD ロバスト Z スコア融合 (`robust_zscore`)**
    - 中央値＋MAD で外れ値耐性を確保しつつ、悪い側（`+3.0`）のみをクリップし、良い側（負の Z）はクリップせず 1 位・2 位の識別解像度を維持。
-8. **部分解析 & メドレー向けタイムライン解析 (`analyze_timeline`)**
+9. **部分解析 & メドレー向けタイムライン解析 (`analyze_timeline`)**
    - `--start` / `--end` による任意秒数切り出し判定、および `--timeline` による時刻区間ごとの推定・連続区間マージ出力に対応。
 
 > **設計検証メモ（採用しなかった案）**: 当初は相対音程遷移ベクトル（Pitch-Class Intervalgram）と固定ラグ上での事後 Viterbi も検証したが、① 実音声 `melody_corr` に残る和音倍音・定常フォルマントと単旋律 MIDI 間のドメイン差で Intervalgram がノイズ源となること、② 6 秒 2 回転調のような極端な条件では固定キー相関が正しい時間ラグ自体を取りこぼすことが定量実験で判明した。全ラグ同時探索の All-Lag Block-Viterbi へ一本化した結果、特徴量サイズ増加ゼロ（`fingerprints.bin` 488 KB 維持）のまま全指標で圧倒的に上回った。
@@ -131,8 +134,10 @@ YouTube プレイリスト＋主要不足アレンジ検索により **47 曲・
 | Improved v1（2段階・単一シフト） | 0.830 (39/47) / 0.872 (41/47) / 0.860 | 0.894 (42/47) / 0.936 (44/47) / 0.915 | 2.34s | `DESIRE ŌTSUKYŌ=28`, `DESIRE MIKURIYA=9`, `REDZONE=3`, `YOUKAIZONE浦和=2` |
 | Improved v2（マルチシフト・広域テンポ・`mel+con`統合） | 0.830 (39/47) / 0.872 (41/47) / 0.868 | 0.894 (42/47) / 0.936 (44/47) / 0.919 | 3.33s | `DESIRE ŌTSUKYŌ=6`, `DESIRE MIKURIYA=6`, `REDZONE=2`, `YOUKAIZONE浦和=3` |
 | Improved v3（＋ピーク窓超過集約＋局所コントラストDTW） | 0.830 (39/47) / 0.894 (42/47) / 0.874 | 0.894 (42/47) / 0.957 (45/47) / 0.926 | 3.61s | `DESIRE ŌTSUKYŌ=3`, `YOUKAIZONE浦和=2`, `REDZONE=2`, `DESIRE MIKURIYA=7` |
-| **Improved v4（Python: All-Lag Block-Viterbi＋復調DTW）** | **0.872 (41/47) / 0.894 (42/47) / 0.902** | **0.936 (44/47) / 0.957 (45/47) / 0.954** | **4.55s** | **`DESIRE ŌTSUKYŌ=1`, `YOUKAIZONE浦和=1`, `YOUKAI TEST TRAIN=4`, `REDZONE=2`, `DESIRE MIKURIYA=13`** |
-| **Improved v4（Pure JS 拡張版・488 KB バイナリ・フル尺）** | — | **0.936 (44/47) / 0.957 (45/47) / 0.953** | **4.67s** (6秒時は `0.48s`) | **`DESIRE ŌTSUKYŌ=1`, `YOUKAIZONE浦和=1`, `YOUKAI TEST TRAIN=5`, `REDZONE=2`, `DESIRE MIKURIYA=11`** |
+| Improved v4（Python: All-Lag Block-Viterbi＋復調DTW） | 0.872 (41/47) / 0.894 (42/47) / 0.902 | 0.936 (44/47) / 0.957 (45/47) / 0.954 | 4.55s | `DESIRE ŌTSUKYŌ=1`, `YOUKAIZONE浦和=1`, `YOUKAI TEST TRAIN=4`, `REDZONE=2`, `DESIRE MIKURIYA=13` |
+| Improved v4.1（Python: ＋片側アルペジオ重複＆尺長ハブ校正） | 0.894 (42/47) / 0.936 (44/47) / 0.926 | 0.957 (45/47) / 0.979 (46/47) / 0.971 | 4.54s | `REDZONE=1`, `YOUKAI TEST TRAIN=2`, `DESIRE MIKURIYA=8`（`HINA` 誤検出 0 件） |
+| **Improved v4.2（Python: ＋MIDI 非アルペジオ重み `55/25/0/20`）** | **0.915 (43/47) / 0.936 (44/47) / 0.936** | **0.979 (46/47) / 0.979 (46/47) / 0.981** | **4.51s** | **`YOUKAI TEST TRAIN=1`, `REDZONE=1`（21/22 アレンジ 100%、外れは `DESIRE MIKURIYA=9` 1曲のみ）** |
+| **Improved v4.2（Pure JS 拡張版・489 KB バイナリ・フル尺）** | — | **0.936 (44/47) / 0.979 (46/47) / 0.952** | **4.67s** (6秒時は `0.46s`) | **`REDZONE=1`, `YOUKAI TEST TRAIN=3`, 6秒 MRR `0.653`（`HINA`/`PETAN` 誤検出 0 件）** |
 
 ### 4.3 強制転調ストレステスト（実音 MAD 16 アレンジ × 4 条件）
 
@@ -148,27 +153,23 @@ YouTube プレイリスト＋主要不足アレンジ検索により **47 曲・
 | **6秒 1回転調 `(0→+3)` @48kHz** | Pure JS | 0.375 (6/16) / 0.625 / 0.516 | **0.688 (11/16) / 0.688 / 0.710** | **+31.3pp Top-1 / +0.194 MRR** |
 | **6秒 2回転調 `(0→+2→+4)` @48kHz** | Pure JS | 0.062 (1/16) / 0.188 / 0.156 | **0.375 (6/16) / 0.625 / 0.526** | **+31.3pp Top-1 (6.0倍) / +0.370 MRR** |
 
-#### アレンジ別 Top-1 成績（v4、実質精度・全 47 曲中 **44 曲が Top-1**）
-- **100% 的中（19 アレンジ）**: `ALICE` (3/3), `CHINESETEA` (3/3), `CIRNO` (3/3), `LUNATE` (3/3), `MAR-MAID` (3/3), `MEGALO` (3/3), `SCARLET` (3/3), `YOU` (3/3), `DARK` (2/2), `ORIENTAL` (2/2), `DEAD` (1/1), `HINA` (1/1), `ILLUSION` (1/1), `MORIYA` (1/1), `PRISTINE` (1/1), `REMOVER` (1/1), `SECOND` (1/1), `SMOOCH` (1/1), `WRIGGLED` (1/1)
-- **惜敗あり（3 アレンジ・計 3 曲のみ）**: `RED` (2/3, 外れは 2 位), `YOUKAI` (3/4, 外れは 4 位), `DESIRE` (2/3, 外れは 13 位)
+#### アレンジ別 Top-1 成績（v4.2 Python、実質精度・22 アレンジ中 **21 アレンジが 100%**・全 47 曲中 **46 曲が Top-1**）
+- **100% 的中（21 アレンジ）**: `ALICE` (3/3), `CHINESETEA` (3/3), `CIRNO` (3/3), `LUNATE` (3/3), `MAR-MAID` (3/3), `MEGALO` (3/3), `RED` (3/3), `SCARLET` (3/3), `YOU` (3/3), `YOUKAI` (4/4), `DARK` (2/2), `ORIENTAL` (2/2), `DEAD` (1/1), `HINA` (1/1), `ILLUSION` (1/1), `MORIYA` (1/1), `PRISTINE` (1/1), `REMOVER` (1/1), `SECOND` (1/1), `SMOOCH` (1/1), `WRIGGLED` (1/1)
+- **惜敗あり（1 アレンジ・計 1 曲のみ）**: `DESIRE` (2/3, 外れは `DESIRE MIKURIYA` 9 位)
 
 ---
 
-## 5. 残る失敗ケースの原因分析（v4 時点・47 曲中 3 曲のみ）
+## 5. 残る失敗ケースの原因分析（v4.2 時点・47 曲中 1 曲のみ）
 
-v4 の転調追跡導入により、v3 で惜敗していた `YOUKAIZONE浦和`（2位→**1位**）と `DESIRE ŌTSUKYŌ ZONE`（3位→**1位**）が 1 位へ救済され、`YOUKAI TEST TRAIN UH!` も 22 位→**4 位**（`con` 単体 1 位）まで浮上しました。残る 3 曲の要因は以下の通りです：
+v4 の転調追跡＋v4.1〜v4.2 の片側ハブ性校正＆MIDI アルペジオ除外により、`YOUKAIZONE浦和`（2位→**1位**）・`DESIRE ŌTSUKYŌ ZONE`（3位→**1位**）・`REDZONE [edKLo-4fCZk]`（2位→**1位**）・`YOUKAI TEST TRAIN UH!`（22位→**1位**）がすべて 1 位へ救済され、`HINA ZONE` 誤検出も **0 件** となりました。残る 1 曲は以下の通りです：
 
-1. **長尺鉄道 MAD における非サビ区間の多さ＋VVVF 倍音ノイズ**
-   - `DESIRE MIKURIYA ZONE` (35.0s, 13位) および `【合作単品】YOUKAI TEST TRAIN UH!` (29.1s, 4位)
-   - 電車の VVVF インバータ音は明確なピッチを持つ倍音成分のため、純粋な HPSS（打音 vs 倍音分離）では原理的にメロディから完全分離しにくい。
-2. **テンポ変化が大きい高速アレンジ**
-   - `REDZONE [edKLo-4fCZk]` (**2位**, 1位とスコア差 `0.22`): `rate=0.90`（約 183 BPM）付近、`con_only` 単体では 1 位まで到達。
+1. **`DESIRE MIKURIYA ZONE`** (35.0s, **9 位**): VVVF インバータ倍音と長尺非サビ区間が支配的。
 
 ---
 
 ## 6. 今後の拡張アイデア（必要になった場合）
 
-現状の非 ML 信号処理ベースで **実質 Top-1 93.6% (44/47) / Top-3 95.7% (45/47) / MRR 0.954**、かつ Chrome 拡張機能（488 KB・Pure JS）でも同等の **Top-1 93.6% / MRR 0.953** に到達しています：
+現状の非 ML 信号処理ベースで **実質 Top-1 97.9% (46/47) / Top-3 97.9% (46/47) / MRR 0.981** に到達しています：
 
 1. **ハイブリッド特徴抽出（95%+ を狙う場合）**: 照合エンジン（2段階 FFT + DTW）はそのまま維持し、入口のメロディ抽出だけ軽量な事前学習モデル（`Basic Pitch` や音源分離）をオプション導入して VVVF 等の倍音ノイズ耐性をさらに高める。
 2. **フル尺 MIDI テンプレート拡充**: 現状 `ZONES_midi/` はサビ 8 小節（11.6 秒）のみのため、A/B メロを含む MIDI を追加すれば長尺 MAD の的中率がさらに向上。
