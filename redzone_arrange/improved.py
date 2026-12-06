@@ -1,25 +1,30 @@
-"""Improved two-stage RED ZONE matcher with multi-shift recovery and timeline mode.
+"""Improved two-stage RED ZONE matcher with All-Lag Block-Viterbi modulation tracking.
 
 Key domain-driven improvements over MY-BEST + V3:
 1. Joint multi-cue FFT alignment: weighted full chroma + true Track-0 melody chroma
-   + local-contrast (chord-suppressed) melody chroma are summed at the *exact same*
-   (pitch_shift, tempo_rate, time_lag), eliminating contradictory alignments.
-2. Parallel melody-focused (`mel+con`) alignment tracking: tracks the best
-   (melody + local-contrast) score and shift alongside the full joint score at zero
-   extra FFT cost. This prevents noisy/reharmonized backing tracks (e.g. railway
-   MADs) from hijacking the pitch shift to a perfect-5th (+7 semitone) harmonic ghost.
-3. Segment-robust alignment verification: evaluates 4 equal sub-segments of the best
-   aligned loop and blends full-loop correlation with top-3-of-4 segment mean so a
-   localized 1-bar MAD SFX/cut does not ruin the true match.
-4. Confidence-weighted multi-window audio voting: slices longer audio clips into
-   overlapping windows across a wide tempo grid and weights each window by its
-   top1-vs-median margin, automatically suppressing non-ZONE intro/outro windows.
-5. Two-stage lightweight candidate shortlisting with multi-peak shift DTW: Stage 1
-   shortlists 52 -> K candidates; Stage 2 runs track-weighted subsequence DTW ONLY
-   on top-K candidates across the unique union of (joint_shift +/- 1) plus
-   melody-best and all-best shifts — eliminating single-shift lock-in while still
-   cutting DTW compute by ~8x.
-6. Robust Z-score fusion (upper-tail clip only) + timeline segmentation for medleys.
+   + local-contrast (chord-suppressed) melody chroma are fused in the frequency domain
+   at the *exact same* (pitch_shift, tempo_rate, time_lag).
+2. Exact All-Lag Block-Viterbi DP (v4 modulation resilience): partitions the shorter
+   sequence into ~1.5s blocks, computes exact block cross-correlations across ALL
+   global time lags L0 and all 12 pitch shifts in two batched IFFTs, and runs
+   vectorized Viterbi DP over (block, shift) at every lag L0 simultaneously.
+   - Non-modulating clips pay zero transition penalty and stay on a constant shift
+     (exact equivalence to fixed-key matching).
+   - Multi-modulating clips (e.g., 2-3 key changes in 6-16s) recover the true global
+     time alignment and exact piecewise pitch-shift trajectory.
+3. Parallel melody-focused (`mel+con`) All-Lag Viterbi tracking: prevents noisy or
+   reharmonized backing tracks (e.g. railway MADs) from hijacking the pitch shift,
+   and separates shared-backing RED ZONE families even across modulations.
+4. Segment-robust alignment verification: blends full-path Viterbi similarity with
+   top-(K-1)-of-K block emissions along the winning path so a localized 1-bar MAD
+   SFX/cut does not ruin the true match.
+5. Confidence-weighted multi-window audio voting + peak-window excess pooling:
+   each sliding window also runs modulation-aware Block-Viterbi alignment.
+6. Two-stage lightweight candidate shortlisting with multi-shift + de-modulated DTW:
+   Stage 1 shortlists 52 -> K candidates; Stage 2 runs track-weighted + local-contrast
+   subsequence DTW across local candidate shifts AND (when Viterbi detects a key
+   change) on the piecewise de-modulated trajectory.
+7. Robust Z-score fusion (upper-tail clip only) + timeline segmentation for medleys.
 """
 
 from __future__ import annotations
@@ -46,6 +51,10 @@ class JointAlignmentResult:
     mel_con_score: float
     mel_con_shift: int
     all_shift: int
+    modulation_shifts: Tuple[int, ...] = ()
+    confirmed_modulation_shifts: Tuple[int, ...] = ()
+    modulation_gain: float = 0.0
+    midi_is_shorter: bool = True
 
 
 @dataclass(frozen=True)
@@ -68,9 +77,17 @@ class ImprovedConfig:
     w_all: float = 0.35
     w_mel: float = 0.30
     w_contrast: float = 0.35
-    # Blend between full aligned loop and top-3-of-4 robust segment mean
+    # Blend between full aligned path and top-(K-1)-of-K robust block mean
     segment_robust_weight: float = 0.35
     n_segments: int = 4
+    # Modulation resilience (All-Lag Block-Viterbi DP)
+    enable_modulation: bool = True
+    modulation_penalty: float = 0.10
+    modulation_display_min_gain: float = 0.05
+    modulation_display_min_emit: float = 0.35
+    viterbi_block_frames: int = 32  # ~1.5s per block at 21.53 fps
+    viterbi_min_blocks: int = 3
+    viterbi_max_blocks: int = 8
     # Search space (full 12 semitones + wide tempo range for fast/slow 音MADs)
     shifts: Tuple[int, ...] = (-6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5)
     rates: Tuple[float, ...] = (0.88, 0.92, 0.96, 1.00, 1.04, 1.08, 1.12)
@@ -80,16 +97,16 @@ class ImprovedConfig:
     window_hop_sec: float = 3.0
     max_windows: int = 8
     window_rrf_k: int = 12
-    # Stage 2: targeted top-K track-weighted DTW reranking (multi-peak shifts)
+    # Stage 2: targeted top-K track-weighted DTW reranking (multi-peak + de-modulated)
     stage2_topk: int = 14
     stage2_shift_radius: int = 1
     # Stage 3: robust Z-score fusion weights (lower score = better match)
-    fuse_w_joint: float = 0.25
-    fuse_w_mel_con: float = 0.15
-    fuse_w_window: float = 0.15
-    fuse_w_peak_window: float = 0.15
-    fuse_w_dtw: float = 0.18
-    fuse_w_dtw_contrast: float = 0.12
+    fuse_w_joint: float = 0.28
+    fuse_w_mel_con: float = 0.14
+    fuse_w_window: float = 0.18
+    fuse_w_peak_window: float = 0.14
+    fuse_w_dtw: float = 0.16
+    fuse_w_dtw_contrast: float = 0.10
     outside_stage2_penalty: float = 1.5
 
 
@@ -140,6 +157,259 @@ def corr_curves_2d_all_shifts(
     return curves, midi_is_shorter
 
 
+def _choose_block_count(short_len: int, cfg: ImprovedConfig, max_blocks_override: Optional[int] = None) -> int:
+    """Choose number of ~1.5s Viterbi blocks given the shorter sequence length."""
+    if not cfg.enable_modulation or short_len < 18:
+        return 1
+    max_b = max_blocks_override if max_blocks_override is not None else cfg.viterbi_max_blocks
+    max_feasible = max(1, short_len // 6)
+    target = int(round(short_len / max(float(cfg.viterbi_block_frames), 1.0)))
+    return max(min(cfg.viterbi_min_blocks, max_feasible), min(max_b, max_feasible, target))
+
+
+def block_corr_joint_and_mc(
+    a_all: np.ndarray,
+    a_mel: np.ndarray,
+    a_con: np.ndarray,
+    m_all: np.ndarray,
+    m_mel: np.ndarray,
+    m_con: np.ndarray,
+    n_blocks: int,
+    cfg: ImprovedConfig,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool]:
+    """Compute exact per-block (E_joint, E_mc, E_all, blens, midi_is_shorter) across ALL lags L0.
+
+    Uses frequency-domain cue fusion so all 3 cues across all blocks and all 12 shifts
+    require only TWO batched ``scipy.fft.irfft`` calls total.
+
+    Returns arrays of shape ``(n_blocks, len(cfg.shifts), n_valid)``.
+    """
+    ta = a_all.shape[1]
+    tm = m_all.shape[1]
+    short_len = min(ta, tm)
+    long_len = max(ta, tm)
+    midi_is_shorter = tm <= ta
+    n_shifts = len(cfg.shifts)
+
+    if short_len < 4 or n_shifts == 0:
+        z = np.zeros((1, max(n_shifts, 1), 1), dtype=np.float64)
+        return z, z, z, np.array([max(short_len, 1)], dtype=np.float64), midi_is_shorter
+
+    n_valid = long_len - short_len + 1
+    n_fft = fft.next_fast_len(long_len)
+    edges = np.linspace(0, short_len, n_blocks + 1, dtype=int)
+    blens = np.diff(edges)
+    max_blen = int(np.max(blens))
+
+    if midi_is_shorter:
+        long_a, long_m, long_c = a_all, a_mel, a_con
+        short_a, short_m, short_c = m_all, m_mel, m_con
+    else:
+        long_a, long_m, long_c = m_all, m_mel, m_con
+        short_a, short_m, short_c = a_all, a_mel, a_con
+
+    # Single shared RFFT of the longer sequence per cue: (12, n_freq)
+    fl_a = fft.rfft(long_a, n=n_fft, axis=1)
+    fl_m = fft.rfft(long_m, n=n_fft, axis=1)
+    fl_c = fft.rfft(long_c, n=n_fft, axis=1)
+
+    # Batch all n_blocks of the shorter sequence into (n_blocks, 12, max_blen) -> single RFFT per cue
+    sb_a = np.zeros((n_blocks, 12, max_blen), dtype=np.float64)
+    sb_m = np.zeros((n_blocks, 12, max_blen), dtype=np.float64)
+    sb_c = np.zeros((n_blocks, 12, max_blen), dtype=np.float64)
+    for q in range(n_blocks):
+        s0, s1 = int(edges[q]), int(edges[q + 1])
+        bl = s1 - s0
+        if bl > 0:
+            sb_a[q, :, :bl] = short_a[:, s0:s1]
+            sb_m[q, :, :bl] = short_m[:, s0:s1]
+            sb_c[q, :, :bl] = short_c[:, s0:s1]
+
+    fs_a = np.conj(fft.rfft(sb_a, n=n_fft, axis=-1))  # (n_blocks, 12, n_freq)
+    fs_m = np.conj(fft.rfft(sb_m, n=n_fft, axis=-1))
+    fs_c = np.conj(fft.rfft(sb_c, n=n_fft, axis=-1))
+
+    n_freq = fl_a.shape[1]
+    w_mc_raw = cfg.w_mel + cfg.w_contrast
+    w_mc_denom = max(w_mc_raw, 1e-8)
+    wm_n = cfg.w_mel / w_mc_denom
+    wc_n = cfg.w_contrast / w_mc_denom
+    w_sum = max(cfg.w_all + w_mc_raw, 1e-8)
+
+    spec_all = np.empty((n_shifts, n_blocks, n_freq), dtype=np.complex128)
+    spec_mc = np.empty((n_shifts, n_blocks, n_freq), dtype=np.complex128)
+
+    # Fuse mel + contrast in frequency domain so we only need 2 batched IFFTs (all & mc)
+    for si, sh in enumerate(cfg.shifts):
+        r = sh % 12
+        if midi_is_shorter:
+            spec_all[si] = np.sum(fl_a[None, :, :] * np.roll(fs_a, r, axis=1), axis=1)
+            spec_mc[si] = np.sum(
+                wm_n * (fl_m[None, :, :] * np.roll(fs_m, r, axis=1))
+                + wc_n * (fl_c[None, :, :] * np.roll(fs_c, r, axis=1)),
+                axis=1,
+            )
+        else:
+            fl_a_r = np.roll(fl_a, r, axis=0)[None, :, :]
+            fl_m_r = np.roll(fl_m, r, axis=0)[None, :, :]
+            fl_c_r = np.roll(fl_c, r, axis=0)[None, :, :]
+            spec_all[si] = np.sum(fl_a_r * fs_a, axis=1)
+            spec_mc[si] = np.sum(wm_n * (fl_m_r * fs_m) + wc_n * (fl_c_r * fs_c), axis=1)
+
+    raw_all = fft.irfft(spec_all, n=n_fft, axis=-1)  # (n_shifts, n_blocks, n_fft)
+    raw_mc = fft.irfft(spec_mc, n=n_fft, axis=-1)
+
+    E_all = np.empty((n_blocks, n_shifts, n_valid), dtype=np.float64)
+    E_mc = np.empty((n_blocks, n_shifts, n_valid), dtype=np.float64)
+    for q in range(n_blocks):
+        s0 = int(edges[q])
+        bl = int(blens[q])
+        inv_b = 1.0 / max(bl, 1)
+        E_all[q] = np.clip(raw_all[:, q, s0 : s0 + n_valid] * inv_b, -1.0, 1.0)
+        E_mc[q] = np.clip(raw_mc[:, q, s0 : s0 + n_valid] * inv_b, -1.0, 1.0)
+
+    E_joint = (cfg.w_all * E_all + w_mc_raw * E_mc) / w_sum
+    return E_joint, E_mc, E_all, blens.astype(np.float64), midi_is_shorter
+
+
+def _filter_confirmed_shift_path(
+    path_shifts: Sequence[int],
+    path_emits: Sequence[float],
+    dom_shift: int,
+    mod_gain: float,
+    min_gain: float,
+    min_emit: float,
+) -> Tuple[int, ...]:
+    """Return compressed shift trajectory only when modulation clearly beats constant-key."""
+    if mod_gain < min_gain:
+        return (int(dom_shift),)
+    kept = [int(sh) for sh, em in zip(path_shifts, path_emits) if em >= min_emit]
+    if not kept:
+        return (int(dom_shift),)
+    comp = [kept[0]]
+    for sh in kept[1:]:
+        if sh != comp[-1]:
+            comp.append(sh)
+    return tuple(comp)
+
+
+def viterbi_all_lags(
+    E: np.ndarray,
+    shifts: Sequence[int],
+    penalty: float,
+    use_segment_robust: bool = False,
+    segment_robust_weight: float = 0.35,
+    backtrack: bool = True,
+    min_display_gain: float = 0.05,
+    min_display_emit: float = 0.35,
+) -> Tuple[float, int, int, Tuple[int, ...], Tuple[int, ...], float]:
+    """Exact vectorized Viterbi DP across all global time lags simultaneously.
+
+    Returns:
+      ``(best_score, dominant_shift, best_lag, path_shifts, confirmed_path, mod_gain)``
+    """
+    n_blocks, n_shifts, n_valid = E.shape
+    if n_blocks == 1:
+        flat_idx = int(np.argmax(E[0]))
+        si, lag = divmod(flat_idx, n_valid)
+        sh = int(shifts[si])
+        return float(E[0, si, lag]), sh, int(lag), (sh,), (sh,), 0.0
+
+    dp = E[0].copy()  # (n_shifts, n_valid)
+    lag_arange = np.arange(n_valid)
+    shift_col = np.arange(n_shifts, dtype=np.int16)[:, None]
+
+    if backtrack:
+        back = np.empty((n_blocks, n_shifts, n_valid), dtype=np.int16)
+        back[0] = shift_col
+        for q in range(1, n_blocks):
+            best_prev_idx = np.argmax(dp, axis=0)
+            best_prev_val = dp[best_prev_idx, lag_arange]
+            jump_val = best_prev_val[None, :] - penalty
+            stay_mask = dp >= jump_val
+            dp = E[q] + np.where(stay_mask, dp, jump_val)
+            back[q] = np.where(stay_mask, shift_col, best_prev_idx[None, :])
+    else:
+        for q in range(1, n_blocks):
+            jump_val = np.max(dp, axis=0, keepdims=True) - penalty
+            dp = E[q] + np.maximum(dp, jump_val)
+
+    flat_idx = int(np.argmax(dp))
+    last_si, best_lag = divmod(flat_idx, n_valid)
+    raw_score = float(dp[last_si, best_lag]) / float(n_blocks)
+
+    if not backtrack:
+        sh = int(shifts[last_si])
+        return raw_score, sh, int(best_lag), (sh,), (sh,), 0.0
+
+    # Backtrack along winning lag only: O(n_blocks)
+    path_idx = [0] * n_blocks
+    curr = last_si
+    for q in range(n_blocks - 1, -1, -1):
+        path_idx[q] = curr
+        curr = int(back[q, curr, best_lag])
+
+    path_shifts = tuple(int(shifts[i]) for i in path_idx)
+    path_emits = [float(E[q, path_idx[q], best_lag]) for q in range(n_blocks)]
+    n_switches = sum(1 for a, b in zip(path_idx, path_idx[1:]) if a != b)
+
+    # Compare Viterbi path against best constant-shift mean at the same winning lag
+    best_const_score = float(np.max(np.mean(E[:, :, best_lag], axis=0)))
+    mod_gain = max(0.0, raw_score - best_const_score)
+
+    # Dominant shift: highest total emission weight across blocks along the path
+    shift_weight: Dict[int, float] = {}
+    for sh, em in zip(path_shifts, path_emits):
+        shift_weight[sh] = shift_weight.get(sh, 0.0) + max(em, 0.0) + 1e-6
+    dom_shift = max(shift_weight.items(), key=lambda x: x[1])[0]
+
+    confirmed_path = _filter_confirmed_shift_path(
+        path_shifts,
+        path_emits,
+        dom_shift,
+        mod_gain,
+        min_gain=min_display_gain,
+        min_emit=min_display_emit,
+    )
+
+    final_score = raw_score
+    if use_segment_robust and segment_robust_weight > 0.0 and n_blocks >= 3:
+        sorted_emits = sorted(path_emits)
+        rob_emit = float(np.mean(sorted_emits[1:]))
+        rob_score = rob_emit - (penalty * n_switches) / float(n_blocks)
+        final_score = float((1.0 - segment_robust_weight) * raw_score + segment_robust_weight * rob_score)
+
+    return final_score, int(dom_shift), int(best_lag), path_shifts, confirmed_path, float(mod_gain)
+
+
+def apply_piecewise_shift(
+    chroma: np.ndarray,
+    block_shifts: Sequence[int],
+    negate: bool = False,
+) -> np.ndarray:
+    """Apply per-block circular pitch shifts to a ``(12, T)`` chroma matrix.
+
+    Used in Stage 2 DTW to de-modulate a multi-key audio clip (``negate=True`` when
+    audio was partitioned) or modulate the MIDI loop (``negate=False`` when MIDI was
+    partitioned) along the recovered Viterbi shift trajectory.
+    """
+    n_blocks = len(block_shifts)
+    total_frames = chroma.shape[1]
+    if n_blocks <= 1 or total_frames == 0:
+        sh = -int(block_shifts[0]) if (n_blocks == 1 and negate) else (int(block_shifts[0]) if n_blocks == 1 else 0)
+        return np.roll(chroma, sh % 12, axis=0) if (sh % 12) != 0 else chroma
+
+    out = np.empty_like(chroma)
+    edges = np.linspace(0, total_frames, n_blocks + 1, dtype=int)
+    for q, sh in enumerate(block_shifts):
+        s0, s1 = int(edges[q]), int(edges[q + 1])
+        if s1 <= s0:
+            continue
+        r = (-int(sh) if negate else int(sh)) % 12
+        out[:, s0:s1] = np.roll(chroma[:, s0:s1], r, axis=0) if r != 0 else chroma[:, s0:s1]
+    return out
+
+
 def _segment_robust_score(
     a_all: np.ndarray,
     a_mel: np.ndarray,
@@ -186,7 +456,6 @@ def _segment_robust_score(
     if len(seg_means) < 2:
         return float(np.mean(frame_sim))
 
-    # Drop the single worst segment to tolerate a 1-bar MAD gag / sound effect / break.
     seg_means.sort()
     return float(np.mean(seg_means[1:]))
 
@@ -197,22 +466,10 @@ def joint_corr_details(
     cfg: ImprovedConfig,
     rates: Optional[Sequence[float]] = None,
     use_segment_robust: bool = True,
+    max_blocks_override: Optional[int] = None,
 ) -> JointAlignmentResult:
-    """Compute joint, melody+contrast, and all-chroma peaks in a single shared-FFT pass."""
+    """Compute modulation-aware All-Lag Block-Viterbi joint, mel+con, and all-chroma peaks."""
     rate_grid = rates if rates is not None else cfg.rates
-    wsum = max(cfg.w_all + cfg.w_mel + cfg.w_contrast, 1e-8)
-    w_mc_sum = max(cfg.w_mel + cfg.w_contrast, 1e-8)
-
-    best_joint = -1e9
-    best_joint_shift = 0
-    best_lag = 0
-    best_rate_arrays: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, bool]] = None
-
-    best_mc = -1e9
-    best_mc_shift = 0
-
-    best_all = -1e9
-    best_all_shift = 0
 
     alen = min(
         audio_feat.all_corr.shape[1],
@@ -223,6 +480,21 @@ def joint_corr_details(
     a_mel = audio_feat.melody_corr[:, :alen]
     a_con = audio_feat.melody_contrast[:, :alen]
 
+    best_joint = -1e9
+    best_joint_shift = 0
+    best_joint_path: Tuple[int, ...] = (0,)
+    best_confirmed_path: Tuple[int, ...] = (0,)
+    best_mod_gain = 0.0
+    best_midi_shorter = True
+    best_fixed_lag = 0
+    best_fixed_rate_arrays: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, bool]] = None
+
+    best_mc = -1e9
+    best_mc_shift = 0
+
+    best_all = -1e9
+    best_all_shift = 0
+
     for rate in rate_grid:
         m_all = stretch_2d(midi_feat.weighted_corr, rate)
         m_mel = stretch_2d(midi_feat.melody_corr, rate)
@@ -231,38 +503,64 @@ def joint_corr_details(
         mlen = min(m_all.shape[1], m_mel.shape[1], m_con.shape[1])
         m_all, m_mel, m_con = m_all[:, :mlen], m_mel[:, :mlen], m_con[:, :mlen]
 
-        c_all, midi_shorter = corr_curves_2d_all_shifts(a_all, m_all, cfg.shifts)
-        c_mel, _ = corr_curves_2d_all_shifts(a_mel, m_mel, cfg.shifts)
-        c_con, _ = corr_curves_2d_all_shifts(a_con, m_con, cfg.shifts)
+        n_blocks = _choose_block_count(min(alen, mlen), cfg, max_blocks_override=max_blocks_override)
+        E_joint, E_mc, E_all, blens, midi_shorter = block_corr_joint_and_mc(
+            a_all, a_mel, a_con, m_all, m_mel, m_con, n_blocks, cfg
+        )
 
-        for shift in cfg.shifts:
-            ca = c_all[shift]
-            cm = c_mel[shift]
-            cc = c_con[shift]
+        # 1. Exact All-Lag Block-Viterbi on joint cues
+        vj_score, vj_shift, vj_lag, vj_path, vj_conf, vj_gain = viterbi_all_lags(
+            E_joint,
+            cfg.shifts,
+            penalty=cfg.modulation_penalty,
+            use_segment_robust=(use_segment_robust and n_blocks >= 3),
+            segment_robust_weight=cfg.segment_robust_weight,
+            backtrack=True,
+            min_display_gain=cfg.modulation_display_min_gain,
+            min_display_emit=cfg.modulation_display_min_emit,
+        )
+        if vj_score > best_joint:
+            best_joint = vj_score
+            best_joint_shift = vj_shift
+            best_joint_path = vj_path
+            best_confirmed_path = vj_conf
+            best_mod_gain = vj_gain
+            best_midi_shorter = midi_shorter
+            best_fixed_lag = vj_lag
+            if n_blocks == 1:
+                best_fixed_rate_arrays = (m_all, m_mel, m_con, midi_shorter)
 
-            joint_curve = (cfg.w_all * ca + cfg.w_mel * cm + cfg.w_contrast * cc) / wsum
-            lag = int(np.argmax(joint_curve))
-            val = float(joint_curve[lag])
-            if val > best_joint:
-                best_joint = val
-                best_joint_shift = shift
-                best_lag = lag
-                best_rate_arrays = (m_all, m_mel, m_con, midi_shorter)
+        # 2. Exact All-Lag Block-Viterbi on melody+contrast cues
+        vmc_score, vmc_shift, _, _, _, _ = viterbi_all_lags(
+            E_mc,
+            cfg.shifts,
+            penalty=cfg.modulation_penalty,
+            use_segment_robust=False,
+            backtrack=False,
+        )
+        if vmc_score > best_mc:
+            best_mc = vmc_score
+            best_mc_shift = vmc_shift
 
-            mc_curve = (cfg.w_mel * cm + cfg.w_contrast * cc) / w_mc_sum
-            mc_val = float(np.max(mc_curve))
-            if mc_val > best_mc:
-                best_mc = mc_val
-                best_mc_shift = shift
+        # 3. Fixed-shift all-chroma peak (weighted mean across blocks = exact full-clip corr)
+        bw = blens / max(float(np.sum(blens)), 1.0)
+        full_all = np.tensordot(bw, E_all, axes=(0, 0))  # (n_shifts, n_valid)
+        all_flat = int(np.argmax(full_all))
+        all_si = all_flat // full_all.shape[1]
+        all_val = float(full_all.flat[all_flat])
+        if all_val > best_all:
+            best_all = all_val
+            best_all_shift = int(cfg.shifts[all_si])
 
-            all_val = float(np.max(ca))
-            if all_val > best_all:
-                best_all = all_val
-                best_all_shift = shift
-
+    # Fallback segment-robust check when modulation is disabled (n_blocks == 1)
     final_joint = best_joint
-    if use_segment_robust and best_rate_arrays is not None and cfg.segment_robust_weight > 0.0:
-        m_all, m_mel, m_con, midi_shorter = best_rate_arrays
+    if (
+        not cfg.enable_modulation
+        and use_segment_robust
+        and best_fixed_rate_arrays is not None
+        and cfg.segment_robust_weight > 0.0
+    ):
+        m_all, m_mel, m_con, midi_shorter = best_fixed_rate_arrays
         seg_score = _segment_robust_score(
             a_all,
             a_mel,
@@ -271,7 +569,7 @@ def joint_corr_details(
             m_mel,
             m_con,
             best_joint_shift,
-            best_lag,
+            best_fixed_lag,
             midi_shorter,
             cfg,
         )
@@ -284,6 +582,10 @@ def joint_corr_details(
         mel_con_score=best_mc,
         mel_con_shift=best_mc_shift,
         all_shift=best_all_shift,
+        modulation_shifts=best_joint_path,
+        confirmed_modulation_shifts=best_confirmed_path,
+        modulation_gain=best_mod_gain,
+        midi_is_shorter=best_midi_shorter,
     )
 
 
@@ -377,12 +679,10 @@ def window_vote_and_peak_scores(
     cfg: ImprovedConfig,
     pooled_fps: float = FPS / POOL,
 ) -> Tuple[Dict[str, float], Dict[str, float]]:
-    """Compute both confidence-weighted RRF votes and peak single-window Z-scores.
+    """Compute both confidence-weighted RRF votes and peak single-window excess scores.
 
-    - ``votes`` (higher=better): rewards sustained agreement across windows.
-    - ``peak_z`` (higher=better): candidate's maximum within-window standardized
-      standout score across all windows, rescuing long clips where the ZONE
-      chorus only occupies 1-2 windows (e.g. 6s out of a 28s railway MAD).
+    Each window runs modulation-aware Block-Viterbi (capped at 3 blocks = ~2s each)
+    so windows straddling a mid-clip key modulation remain accurate without heavy overhead.
     """
     windows = slice_audio_windows(
         audio_feat,
@@ -408,8 +708,8 @@ def window_vote_and_peak_scores(
                 cfg,
                 rates=cfg.window_rates,
                 use_segment_robust=False,
+                max_blocks_override=3,
             )
-            # Blend joint + melody-focused score per window to resist backing noise
             sim = 0.65 * res.joint_score + 0.35 * res.mel_con_score
             w_scores.append((name, sim))
         w_scores.sort(key=lambda x: x[1], reverse=True)
@@ -425,8 +725,6 @@ def window_vote_and_peak_scores(
             votes[name] += conf * rrf
             fallback_votes[name] += rrf
 
-            # Raw excess over window median (not divided by tiny noise MAD) avoids
-            # inflating flat non-ZONE noise windows while preserving true chorus spikes.
             excess = max(float(sim) - med_sim, 0.0)
             if excess > peak_excess[name]:
                 peak_excess[name] = excess
@@ -453,12 +751,7 @@ def robust_zscore(
     higher_is_better: bool = False,
     clip_bad: float = 3.0,
 ) -> Dict[str, float]:
-    """Convert raw scores into lower-is-better robust Z-scores.
-
-    Uses median and MAD (falling back to std) and clips ONLY the bad outlier tail
-    (``+clip_bad``) so winning candidates in the good tail (negative Z) retain
-    full resolution and never tie artificially.
-    """
+    """Convert raw scores into lower-is-better robust Z-scores (upper-tail clip only)."""
     finite_vals = np.array([v for v in scores.values() if np.isfinite(v)], dtype=np.float64)
     if finite_vals.size == 0:
         return {k: clip_bad for k in scores.keys()}
@@ -483,14 +776,8 @@ def _collect_stage2_shifts(
     radius: int,
     allowed_shifts: set[int],
 ) -> List[int]:
-    """Build multi-peak candidate shift set for Stage 2 DTW.
-
-    Includes ``joint_shift +/- radius`` plus the melody+contrast peak and
-    all-chroma peak so a fifth-harmonic ghost on ``all`` cannot lock out the
-    true melody shift.
-    """
+    """Build multi-peak candidate shift set for Stage 2 DTW."""
     shifts: List[int] = []
-    # Put Stage 1 center shift first so exact DTW ties preserve the Stage 1 shift.
     offsets = [0]
     for step in range(1, radius + 1):
         offsets.extend((-step, step))
@@ -512,7 +799,7 @@ def rank_query_improved(
     cfg: Optional[ImprovedConfig] = None,
     pooled_fps: float = FPS / POOL,
 ) -> Tuple[RankedList, Dict[str, Dict[str, float]]]:
-    """Run the full two-stage improved matching pipeline for a single query.
+    """Run the full two-stage modulation-aware matching pipeline for a single query.
 
     Returns:
       (ranked_list, diagnostics)
@@ -522,7 +809,7 @@ def rank_query_improved(
     if not midi_feats:
         return [], {}
 
-    # --- Stage 1: Fast shared-FFT joint + melody-focused alignment over all candidates ---
+    # --- Stage 1: Exact All-Lag Block-Viterbi joint + melody-focused alignment ---
     joint_raw: Dict[str, float] = {}
     mel_con_raw: Dict[str, float] = {}
     stage1_details: Dict[str, JointAlignmentResult] = {}
@@ -533,7 +820,7 @@ def rank_query_improved(
         joint_raw[name] = res.joint_score
         mel_con_raw[name] = res.mel_con_score
 
-    # --- Stage 1b: Confidence-weighted multi-window voting + peak-window Z-pooling ---
+    # --- Stage 1b: Confidence-weighted multi-window voting + peak-window excess pooling ---
     need_win = (cfg.fuse_w_window > 0.0) or (cfg.fuse_w_peak_window > 0.0)
     if need_win:
         win_raw, peak_win_raw = window_vote_and_peak_scores(
@@ -556,7 +843,7 @@ def rank_query_improved(
         else {n: 0.0 for n in midi_feats}
     )
 
-    # Pre-rank for Stage 2 shortlisting (combines global, melody+contrast, window vote, and peak window)
+    # Pre-rank for Stage 2 shortlisting
     s1_denom = max(
         cfg.fuse_w_joint + cfg.fuse_w_mel_con + cfg.fuse_w_window + cfg.fuse_w_peak_window,
         1e-8,
@@ -573,7 +860,7 @@ def rank_query_improved(
     }
     shortlist = sorted(s1_combined.keys(), key=lambda n: s1_combined[n])[: max(cfg.stage2_topk, 0)]
 
-    # --- Stage 2: Targeted Multi-Shift Track-Weighted DTW + Local-Contrast DTW on top-K only ---
+    # --- Stage 2: Multi-Shift + De-Modulated Track-Weighted & Local-Contrast DTW ---
     dtw_raw: Dict[str, float] = {}
     dtw_con_raw: Dict[str, float] = {}
     dtw_shifts: Dict[str, int] = {}
@@ -602,6 +889,48 @@ def rank_query_improved(
                         best_con_dtw = sc_c
                         if cfg.fuse_w_dtw <= 0.0:
                             best_sh = sh
+
+            # When Viterbi detected mid-clip modulation, also score the piecewise de-modulated
+            # trajectory (with a tiny per-switch regularization so unmodulated paths aren't hurt).
+            if cfg.enable_modulation and len(set(res.modulation_shifts)) > 1:
+                n_sw = sum(
+                    1
+                    for a, b in zip(res.modulation_shifts, res.modulation_shifts[1:])
+                    if a != b
+                )
+                dtw_mod_reg = 0.015 * n_sw
+                if res.midi_is_shorter:
+                    if cfg.fuse_w_dtw > 0.0:
+                        m_dtw_mod = apply_piecewise_shift(
+                            m_feat.weighted_dtw, res.modulation_shifts, negate=False
+                        )
+                        sc_m = subseq_dtw_score(audio_feat.dtw_chroma, m_dtw_mod, shift=0) + dtw_mod_reg
+                        if sc_m < best_dtw:
+                            best_dtw = sc_m
+                            best_sh = res.joint_shift
+                    if cfg.fuse_w_dtw_contrast > 0.0:
+                        m_con_mod = apply_piecewise_shift(
+                            m_feat.melody_contrast, res.modulation_shifts, negate=False
+                        )
+                        sc_cm = subseq_dtw_score(audio_feat.melody_contrast, m_con_mod, shift=0) + dtw_mod_reg
+                        if sc_cm < best_con_dtw:
+                            best_con_dtw = sc_cm
+                else:
+                    if cfg.fuse_w_dtw > 0.0:
+                        a_dtw_demod = apply_piecewise_shift(
+                            audio_feat.dtw_chroma, res.modulation_shifts, negate=True
+                        )
+                        sc_m = subseq_dtw_score(a_dtw_demod, m_feat.weighted_dtw, shift=0) + dtw_mod_reg
+                        if sc_m < best_dtw:
+                            best_dtw = sc_m
+                            best_sh = res.joint_shift
+                    if cfg.fuse_w_dtw_contrast > 0.0:
+                        a_con_demod = apply_piecewise_shift(
+                            audio_feat.melody_contrast, res.modulation_shifts, negate=True
+                        )
+                        sc_cm = subseq_dtw_score(a_con_demod, m_feat.melody_contrast, shift=0) + dtw_mod_reg
+                        if sc_cm < best_con_dtw:
+                            best_con_dtw = sc_cm
 
             if cfg.fuse_w_dtw > 0.0:
                 dtw_raw[name] = best_dtw
@@ -632,6 +961,7 @@ def rank_query_improved(
             if name in z_dtw_con
             else cfg.fuse_w_dtw_contrast * cfg.outside_stage2_penalty
         )
+
         score = base + dtw_term + dtw_con_term
         if name in dtw_shifts:
             shift = dtw_shifts[name]
@@ -647,6 +977,10 @@ def rank_query_improved(
         "peak_window_raw": peak_win_raw,
         "dtw_raw": dtw_raw,
         "dtw_contrast_raw": dtw_con_raw,
+        "modulation_paths": {name: res.modulation_shifts for name, res in stage1_details.items()},
+        "confirmed_modulation_paths": {
+            name: res.confirmed_modulation_shifts for name, res in stage1_details.items()
+        },
     }
     return final_rows, diagnostics
 
@@ -684,6 +1018,7 @@ def analyze_timeline(
                 cfg,
                 rates=cfg.window_rates,
                 use_segment_robust=False,
+                max_blocks_override=3,
             )
             sim = 0.65 * res.joint_score + 0.35 * res.mel_con_score
             scored.append((name, sim, res.joint_shift))

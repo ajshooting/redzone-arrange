@@ -28,10 +28,14 @@ from redzone_arrange.improved import (
     JointAlignmentResult,
     _collect_stage2_shifts,
     analyze_timeline,
+    apply_piecewise_shift,
+    block_corr_joint_and_mc,
     corr_curves_2d_all_shifts,
+    joint_corr_details,
     joint_corr_score,
     rank_query_improved,
     robust_zscore,
+    viterbi_all_lags,
     window_vote_and_peak_scores,
     window_vote_scores,
 )
@@ -188,8 +192,8 @@ class TestImprovedMatcher(unittest.TestCase):
             # Only 3 shortlisted candidates (not all 6!) were sent to Stage 2 DTW
             self.assertEqual(len(diag["dtw_raw"]), 3)
             self.assertEqual(len(diag["dtw_contrast_raw"]), 3)
-            # At most 3 candidates * 5 shifts * 2 DTW cues (weighted + contrast) = 30 calls
-            self.assertLessEqual(mock_dtw.call_count, 30)
+            # At most 3 candidates * (5 shifts * 2 DTW cues + 2 de-modulated DTW calls) = 36 calls
+            self.assertLessEqual(mock_dtw.call_count, 36)
 
     def test_robust_zscore_resists_single_outlier_and_preserves_good_tail(self) -> None:
         # 5 normal candidates + 1 extreme outlier
@@ -334,6 +338,144 @@ class TestImprovedMatcher(unittest.TestCase):
         # Melody local-contrast similarity between ILLUSION and LUNATE must be substantially lower
         # than their unweighted full-chroma similarity (where identical chords/arp/bass dominate).
         self.assertLess(mel_con_sim, unweighted_sim - 0.15)
+
+    def test_block_corr_matches_full_fft_for_both_orientations(self) -> None:
+        """Weighted average of block_corr_joint_and_mc must equal exact full-clip FFT corr."""
+        rng = np.random.default_rng(1234)
+        cfg = ImprovedConfig(w_all=0.35, w_mel=0.30, w_contrast=0.35)
+        for ta, tm in [(120, 80), (80, 120)]:
+            a_all = normalize_framewise(rng.random((12, ta)))
+            a_mel = normalize_framewise(rng.random((12, ta)))
+            a_con = normalize_framewise(rng.random((12, ta)))
+            m_all = normalize_framewise(rng.random((12, tm)))
+            m_mel = normalize_framewise(rng.random((12, tm)))
+            m_con = normalize_framewise(rng.random((12, tm)))
+
+            E_joint, _, E_all, blens, midi_shorter = block_corr_joint_and_mc(
+                a_all, a_mel, a_con, m_all, m_mel, m_con, n_blocks=4, cfg=cfg
+            )
+            self.assertEqual(midi_shorter, tm <= ta)
+            bw = blens / np.sum(blens)
+            avg_joint = np.tensordot(bw, E_joint, axes=(0, 0))
+            avg_all = np.tensordot(bw, E_all, axes=(0, 0))
+
+            c_all, _ = corr_curves_2d_all_shifts(a_all, m_all, cfg.shifts)
+            c_mel, _ = corr_curves_2d_all_shifts(a_mel, m_mel, cfg.shifts)
+            c_con, _ = corr_curves_2d_all_shifts(a_con, m_con, cfg.shifts)
+            for si, sh in enumerate(cfg.shifts):
+                ref_joint = 0.35 * c_all[sh] + 0.30 * c_mel[sh] + 0.35 * c_con[sh]
+                np.testing.assert_allclose(avg_joint[si], ref_joint, atol=1e-10)
+                np.testing.assert_allclose(avg_all[si], c_all[sh], atol=1e-10)
+
+    def test_all_lag_viterbi_and_ranker_recover_3_mid_clip_modulations(self) -> None:
+        """All-Lag Block-Viterbi + De-Modulated DTW must recover SONG_4 #1 across 3 modulations."""
+        rng = np.random.default_rng(2027)
+        n_midi = 160
+        shared_backing = np.zeros((12, n_midi), dtype=np.float64)
+        chords = [(0, 4, 7), (5, 9, 0), (7, 11, 2), (9, 0, 4)]
+        for idx in range(10):
+            ch = chords[idx % len(chords)]
+            st, ed = idx * 16, min((idx + 1) * 16, n_midi)
+            for p in ch:
+                shared_backing[p, st:ed] = 1.0
+        shared_backing = normalize_framewise(shared_backing)
+
+        midi_feats = {
+            f"SONG_{i}.mid": _make_synthetic_song(rng, shared_backing, n_midi, melody_seed=500 + i)
+            for i in range(6)
+        }
+        target = midi_feats["SONG_4.mid"]
+        quarter_shifts = (-2, 0, 2, 4)
+
+        # Case A (audio longer than MIDI): embed SONG_4 at lag=20 with 3 modulations
+        a_all = normalize_framewise(rng.random((12, 200)) * 0.15)
+        a_mel = normalize_framewise(rng.random((12, 200)) * 0.15)
+        qlen = n_midi // 4
+        for q, sh in enumerate(quarter_shifts):
+            st, ed = q * qlen, (q + 1) * qlen
+            b_sh = np.roll(shared_backing[:, st:ed], sh, axis=0)
+            m_sh = np.roll(target.melody_corr[:, st:ed], sh, axis=0)
+            a_all[:, 20 + st : 20 + ed] = normalize_framewise(1.8 * b_sh + 1.0 * m_sh)
+            a_mel[:, 20 + st : 20 + ed] = normalize_framewise(0.9 * b_sh + 1.3 * m_sh)
+
+        af_long = AudioImprovedFeatures(
+            all_corr=a_all,
+            melody_corr=a_mel,
+            melody_contrast=local_contrast_chroma(a_mel, win_frames=17),
+            dtw_chroma=a_all,
+        )
+        cfg_mod = ImprovedConfig(
+            rates=(1.0,),
+            window_rates=(1.0,),
+            window_sec=2.5,
+            window_hop_sec=1.5,
+            stage2_topk=3,
+            viterbi_block_frames=40,
+            viterbi_min_blocks=4,
+            viterbi_max_blocks=4,
+            modulation_penalty=0.10,
+        )
+        cfg_fixed = ImprovedConfig(
+            rates=(1.0,),
+            window_rates=(1.0,),
+            enable_modulation=False,
+        )
+
+        res_mod = joint_corr_details(af_long, target, cfg_mod)
+        res_fix = joint_corr_details(af_long, target, cfg_fixed)
+        self.assertEqual(res_mod.modulation_shifts, quarter_shifts)
+        self.assertGreater(res_mod.joint_score, res_fix.joint_score + 0.20)
+
+        ranked, diag = rank_query_improved(af_long, midi_feats, cfg=cfg_mod, pooled_fps=20.0)
+        self.assertEqual(ranked[0][0], "SONG_4.mid")
+        self.assertEqual(diag["modulation_paths"]["SONG_4.mid"], quarter_shifts)
+
+        # Case B (short 6s audio SHORTER than MIDI, Chrome extension scenario):
+        # Take frames 32..128 (96 frames) of SONG_4 modulated 3 times (0 -> +2 -> +4 -> -5)
+        short_shifts = (0, 2, 4, -5)
+        a_s_all = np.zeros((12, 96), dtype=np.float64)
+        a_s_mel = np.zeros((12, 96), dtype=np.float64)
+        for q, sh in enumerate(short_shifts):
+            st, ed = q * 24, (q + 1) * 24
+            a_s_all[:, st:ed] = np.roll(target.weighted_corr[:, 32 + st : 32 + ed], sh, axis=0)
+            a_s_mel[:, st:ed] = np.roll(target.melody_corr[:, 32 + st : 32 + ed], sh, axis=0)
+        af_short = AudioImprovedFeatures(
+            all_corr=a_s_all,
+            melody_corr=a_s_mel,
+            melody_contrast=local_contrast_chroma(a_s_mel, win_frames=17),
+            dtw_chroma=a_s_all,
+        )
+        cfg_short = ImprovedConfig(
+            rates=(1.0,),
+            window_rates=(1.0,),
+            viterbi_block_frames=24,
+            viterbi_min_blocks=4,
+            viterbi_max_blocks=4,
+            modulation_penalty=0.10,
+        )
+        res_short = joint_corr_details(af_short, target, cfg_short)
+        self.assertFalse(res_short.midi_is_shorter)
+        self.assertEqual(res_short.modulation_shifts, short_shifts)
+        ranked_short, _ = rank_query_improved(af_short, midi_feats, cfg=cfg_short, pooled_fps=20.0)
+        self.assertEqual(ranked_short[0][0], "SONG_4.mid")
+
+        # Verify piecewise de-modulation recovers exact original key for Stage 2 DTW
+        demod = apply_piecewise_shift(a_s_all, short_shifts, negate=True)
+        np.testing.assert_allclose(demod, target.weighted_corr[:, 32:128], atol=1e-12)
+
+        # Verify noisy edge-block flickers do NOT produce false confirmed modulation paths
+        E_edge = np.full((4, 3, 2), 0.10, dtype=np.float64)
+        # Blocks 1..3 cleanly match shift index 1 (+0), block 0 is weak noisy edge matching shift index 0 (-1)
+        E_edge[1:, 1, 0] = 0.72
+        E_edge[0, 1, 0] = 0.14
+        E_edge[0, 0, 0] = 0.28  # raw Viterbi jumps on edge (gain 0.14 > pen 0.10), but emit=0.28 < 0.35 & mod_gain=0.01 < 0.05
+        _, dom, _, raw_p, conf_p, mg = viterbi_all_lags(
+            E_edge, shifts=(-1, 0, 1), penalty=0.10, min_display_gain=0.05, min_display_emit=0.35
+        )
+        self.assertEqual(raw_p, (-1, 0, 0, 0))
+        self.assertEqual(dom, 0)
+        self.assertEqual(conf_p, (0,))
+        self.assertLess(mg, 0.05)
 
 
 if __name__ == "__main__":

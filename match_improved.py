@@ -118,8 +118,8 @@ def main() -> None:
 
     cfg = ImprovedConfig(
         stage2_topk=0 if args.no_dtw else args.stage2_topk,
-        fuse_w_dtw=0.0 if args.no_dtw else 0.18,
-        fuse_w_dtw_contrast=0.0 if args.no_dtw else 0.12,
+        fuse_w_dtw=0.0 if args.no_dtw else 0.16,
+        fuse_w_dtw_contrast=0.0 if args.no_dtw else 0.10,
     )
 
     print(f"MIDI candidates: {len(midi_feats)} (loaded in {t_midi:.2f}s)")
@@ -162,18 +162,25 @@ def main() -> None:
                 )
             continue
 
-        ranked, _ = rank_query_improved(a_feat, midi_feats, cfg=cfg)
+        ranked, diag = rank_query_improved(a_feat, midi_feats, cfg=cfg)
         predictions[q_name] = ranked
 
         lb = infer_label(q_name, midi_names)
         if lb is not None:
             labels[q_name] = lb
 
+        mod_paths = diag.get("confirmed_modulation_paths", {})
         print("\n==================================================")
         print(f"Query: {q_name}")
         for i, (name, score, shift) in enumerate(ranked[: args.top_n], start=1):
             mark = " <-- TRUE" if lb == name else ""
-            print(f" {i:2d}. {name:28s} score={score:+.4f} shift={shift:+d}{mark}")
+            comp_path = mod_paths.get(name, ())
+            mod_str = (
+                " mod=" + "->".join(f"{s:+d}" for s in comp_path)
+                if len(comp_path) > 1
+                else ""
+            )
+            print(f" {i:2d}. {name:28s} score={score:+.4f} shift={shift:+d}{mod_str}{mark}")
 
     t_queries = time.perf_counter() - t_q0
     print(f"\nTotal query time: {t_queries:.2f}s ({t_queries / max(len(audio_paths), 1):.2f}s/query)")

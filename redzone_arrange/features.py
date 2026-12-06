@@ -35,7 +35,7 @@ class AudioImprovedFeatures:
     """Multi-cue audio features aligned with MidiImprovedFeatures."""
 
     all_corr: np.ndarray  # (12, T_pool) harmonic CENS chroma
-    melody_corr: np.ndarray  # (12, T_pool) melody-register (G3..C6) CQT chroma
+    melody_corr: np.ndarray  # (12, T_pool) melody-register (G3..G6) CQT chroma
     melody_contrast: np.ndarray  # (12, T_pool) local-contrast (chord-suppressed) melody chroma
     dtw_chroma: np.ndarray  # (12, T_full) Top-K masked CQT chroma for DTW reranking
 
