@@ -30,6 +30,7 @@ from redzone_arrange.improved import (
     analyze_timeline,
     apply_piecewise_shift,
     block_corr_joint_and_mc,
+    compute_hubness_penalties,
     corr_curves_2d_all_shifts,
     joint_corr_details,
     joint_corr_score,
@@ -476,6 +477,30 @@ class TestImprovedMatcher(unittest.TestCase):
         self.assertEqual(dom, 0)
         self.assertEqual(conf_p, (0,))
         self.assertLess(mg, 0.05)
+
+    def test_hubness_penalties_are_strictly_one_sided(self) -> None:
+        """Arpeggio-overlap & length hubness trim must penalize only upper-tail outliers."""
+        dummy = np.ones((12, 100), dtype=np.float64)
+        dummy_long = np.ones((12, 200), dtype=np.float64)
+        feats = {
+            "LOW.mid": MidiImprovedFeatures(dummy, dummy, dummy, dummy, arpeggio_overlap=0.22),
+            "MED1.mid": MidiImprovedFeatures(dummy, dummy, dummy, dummy, arpeggio_overlap=0.30),
+            "MED2.mid": MidiImprovedFeatures(dummy, dummy, dummy, dummy, arpeggio_overlap=0.32),
+            "HIGH_ARP.mid": MidiImprovedFeatures(dummy, dummy, dummy, dummy, arpeggio_overlap=0.45),
+            "LONG_2X.mid": MidiImprovedFeatures(dummy_long, dummy_long, dummy_long, dummy_long, arpeggio_overlap=0.28),
+        }
+        cfg = ImprovedConfig(hubness_arp_weight=0.80, hubness_length_weight=0.02)
+        pen_j, pen_mc = compute_hubness_penalties(feats, cfg)
+        # Never gives a negative penalty (bonus) to low-overlap tracks
+        for name in feats:
+            self.assertGreaterEqual(pen_j[name], 0.0)
+            self.assertGreaterEqual(pen_mc[name], 0.0)
+        self.assertEqual(pen_mc["LOW.mid"], 0.0)
+        self.assertEqual(pen_mc["MED1.mid"], 0.0)
+        # High arpeggio overlap and 2x length are cleanly trimmed
+        self.assertGreater(pen_mc["HIGH_ARP.mid"], 0.08)
+        self.assertGreater(pen_j["HIGH_ARP.mid"], 0.05)
+        self.assertAlmostEqual(pen_mc["LONG_2X.mid"], 0.02, places=6)
 
 
 if __name__ == "__main__":

@@ -13,10 +13,10 @@ from scipy import ndimage
 from .config import CHROMA_FS, FPS, HOP_LENGTH, POOL, SR, TOP_K_PITCHES
 
 DEFAULT_TRACK_WEIGHTS: Dict[str, float] = {
-    "melody": 0.45,
+    "melody": 0.55,
     "chord": 0.25,
-    "arpeggio": 0.15,
-    "bass": 0.15,
+    "arpeggio": 0.0,
+    "bass": 0.20,
 }
 
 
@@ -28,6 +28,7 @@ class MidiImprovedFeatures:
     melody_corr: np.ndarray  # (12, T_pool) pure Track-0 melody chroma
     melody_contrast: np.ndarray  # (12, T_pool) local-contrast melody chroma
     weighted_dtw: np.ndarray  # (12, T_full) frame-max normalized track-weighted chroma for DTW
+    arpeggio_overlap: float = 0.0  # self-similarity of Track-0 melody to own Track-2 arpeggio (debias prior)
 
 
 @dataclass(frozen=True)
@@ -455,11 +456,26 @@ def extract_midi_improved(
     contrast_win = max(5, int(round(contrast_sec * pooled_fps)) | 1)
     melody_contrast = local_contrast_chroma(melody_corr, win_frames=contrast_win)
 
+    # Measure Track-0 melody overlap with own Track-2 arpeggio (O(1) per MIDI, zero audio labels).
+    # Tracks whose melody heavily coincides with shared 16th-note arpeggios (e.g. HINA/CHINESETEA)
+    # otherwise act as false-positive magnets on arpeggio-only or backing-heavy audio.
+    arp_overlap = 0.0
+    if "arpeggio" in role_chromas:
+        arp_s = ndimage.uniform_filter1d(role_chromas["arpeggio"], size=5, axis=1, mode="nearest")
+        arp_corr = pool_2d(normalize_framewise(arp_s), pool)
+        arp_con = local_contrast_chroma(arp_corr, win_frames=contrast_win)
+        ov_len = min(melody_corr.shape[1], arp_corr.shape[1])
+        if ov_len >= 4:
+            s_m = float(np.mean(np.sum(melody_corr[:, :ov_len] * arp_corr[:, :ov_len], axis=0)))
+            s_c = float(np.mean(np.sum(melody_contrast[:, :ov_len] * arp_con[:, :ov_len], axis=0)))
+            arp_overlap = float((0.30 * s_m + 0.35 * s_c) / 0.65)
+
     return MidiImprovedFeatures(
         weighted_corr=weighted_corr,
         melody_corr=melody_corr,
         melody_contrast=melody_contrast,
         weighted_dtw=weighted_dtw,
+        arpeggio_overlap=arp_overlap,
     )
 
 

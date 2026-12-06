@@ -88,6 +88,11 @@ class ImprovedConfig:
     viterbi_block_frames: int = 32  # ~1.5s per block at 21.53 fps
     viterbi_min_blocks: int = 3
     viterbi_max_blocks: int = 8
+    # One-sided pure-MIDI hubness & template-length calibration (zero audio labels):
+    # trims only extreme arpeggio-overlapping melodies (e.g. HINA/CHINESETEA/NATSU/KAGIYAMA)
+    # and 2x-length templates (e.g. 24s PETAN/RED ZONE SHRINE) without boosting low-overlap tracks.
+    hubness_arp_weight: float = 0.80
+    hubness_length_weight: float = 0.02
     # Search space (full 12 semitones + wide tempo range for fast/slow 音MADs)
     shifts: Tuple[int, ...] = (-6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5)
     rates: Tuple[float, ...] = (0.88, 0.92, 0.96, 1.00, 1.04, 1.08, 1.12)
@@ -673,6 +678,48 @@ def slice_audio_windows(
     ]
 
 
+def compute_hubness_penalties(
+    midi_feats: Dict[str, MidiImprovedFeatures],
+    cfg: ImprovedConfig,
+) -> Tuple[Dict[str, float], Dict[str, float]]:
+    """Compute one-sided per-MIDI calibration penalties (pen_joint, pen_mc) from MIDI metadata only.
+
+    - Arpeggio-overlap excess: penalizes only MIDIs above the 75th percentile of Track-0 melody
+      overlap with their own Track-2 arpeggio (prevents arpeggio-only false-positive hijacking).
+    - Length excess: mildly penalizes templates significantly longer than the median (e.g. 24s vs 11.6s)
+      to neutralize extreme-value multiple-lag bias on short clips.
+    """
+    names = list(midi_feats.keys())
+    pen_joint: Dict[str, float] = {n: 0.0 for n in names}
+    pen_mc: Dict[str, float] = {n: 0.0 for n in names}
+    if len(names) < 4:
+        return pen_joint, pen_mc
+
+    w_mc_frac = (cfg.w_mel + cfg.w_contrast) / max(cfg.w_all + cfg.w_mel + cfg.w_contrast, 1e-8)
+
+    if cfg.hubness_arp_weight > 0.0:
+        ovs = [float(midi_feats[n].arpeggio_overlap) for n in names if midi_feats[n].arpeggio_overlap > 0.0]
+        if len(ovs) >= 4:
+            q75 = float(np.percentile(ovs, 75))
+            for n in names:
+                ex = max(0.0, float(midi_feats[n].arpeggio_overlap) - q75)
+                if ex > 0.0:
+                    pen_mc[n] += cfg.hubness_arp_weight * ex
+                    pen_joint[n] += w_mc_frac * cfg.hubness_arp_weight * ex
+
+    if cfg.hubness_length_weight > 0.0:
+        lengths = [float(midi_feats[n].weighted_corr.shape[1]) for n in names]
+        med_len = max(float(np.median(lengths)), 1.0)
+        for n in names:
+            ex_len = max(0.0, float(np.log2(midi_feats[n].weighted_corr.shape[1] / med_len)))
+            if ex_len > 0.0:
+                p_len = cfg.hubness_length_weight * ex_len
+                pen_mc[n] += p_len
+                pen_joint[n] += p_len
+
+    return pen_joint, pen_mc
+
+
 def window_vote_and_peak_scores(
     audio_feat: AudioImprovedFeatures,
     midi_feats: Dict[str, MidiImprovedFeatures],
@@ -696,6 +743,7 @@ def window_vote_and_peak_scores(
     if not windows or not midi_feats:
         return votes, peak_excess
 
+    pen_joint, pen_mc = compute_hubness_penalties(midi_feats, cfg)
     total_conf = 0.0
     fallback_votes: Dict[str, float] = {name: 0.0 for name in midi_feats.keys()}
 
@@ -710,7 +758,7 @@ def window_vote_and_peak_scores(
                 use_segment_robust=False,
                 max_blocks_override=3,
             )
-            sim = 0.65 * res.joint_score + 0.35 * res.mel_con_score
+            sim = 0.65 * (res.joint_score - pen_joint[name]) + 0.35 * (res.mel_con_score - pen_mc[name])
             w_scores.append((name, sim))
         w_scores.sort(key=lambda x: x[1], reverse=True)
 
@@ -810,6 +858,7 @@ def rank_query_improved(
         return [], {}
 
     # --- Stage 1: Exact All-Lag Block-Viterbi joint + melody-focused alignment ---
+    pen_joint, pen_mc = compute_hubness_penalties(midi_feats, cfg)
     joint_raw: Dict[str, float] = {}
     mel_con_raw: Dict[str, float] = {}
     stage1_details: Dict[str, JointAlignmentResult] = {}
@@ -817,8 +866,8 @@ def rank_query_improved(
     for name, m_feat in midi_feats.items():
         res = joint_corr_details(audio_feat, m_feat, cfg, use_segment_robust=True)
         stage1_details[name] = res
-        joint_raw[name] = res.joint_score
-        mel_con_raw[name] = res.mel_con_score
+        joint_raw[name] = res.joint_score - pen_joint[name]
+        mel_con_raw[name] = res.mel_con_score - pen_mc[name]
 
     # --- Stage 1b: Confidence-weighted multi-window voting + peak-window excess pooling ---
     need_win = (cfg.fuse_w_window > 0.0) or (cfg.fuse_w_peak_window > 0.0)
@@ -1008,6 +1057,7 @@ def analyze_timeline(
         pooled_fps=pooled_fps,
     )
 
+    pen_joint, pen_mc = compute_hubness_penalties(midi_feats, cfg)
     raw_segments: List[TimelineSegment] = []
     for st_sec, ed_sec, w_feat in windows:
         scored: List[Tuple[str, float, int]] = []
@@ -1020,7 +1070,7 @@ def analyze_timeline(
                 use_segment_robust=False,
                 max_blocks_override=3,
             )
-            sim = 0.65 * res.joint_score + 0.35 * res.mel_con_score
+            sim = 0.65 * (res.joint_score - pen_joint[name]) + 0.35 * (res.mel_con_score - pen_mc[name])
             scored.append((name, sim, res.joint_shift))
         scored.sort(key=lambda x: x[1], reverse=True)
 
@@ -1064,6 +1114,9 @@ def save_midi_cache(cache_path: str, midi_feats: Dict[str, MidiImprovedFeatures]
     arrays: Dict[str, np.ndarray] = {}
     names = sorted(midi_feats.keys())
     arrays["__names__"] = np.array(names, dtype=object)
+    arrays["__arp_overlap__"] = np.array(
+        [float(midi_feats[n].arpeggio_overlap) for n in names], dtype=np.float32
+    )
     for idx, name in enumerate(names):
         f = midi_feats[name]
         arrays[f"w_{idx}"] = f.weighted_corr.astype(np.float32)
@@ -1077,6 +1130,7 @@ def load_midi_cache(cache_path: str) -> Dict[str, MidiImprovedFeatures]:
     """Load extracted MIDI features previously saved via ``save_midi_cache``."""
     data = np.load(cache_path, allow_pickle=True)
     names = [str(n) for n in data["__names__"]]
+    arp_ovs = data["__arp_overlap__"] if "__arp_overlap__" in data else np.zeros(len(names))
     out: Dict[str, MidiImprovedFeatures] = {}
     for idx, name in enumerate(names):
         out[name] = MidiImprovedFeatures(
@@ -1084,5 +1138,6 @@ def load_midi_cache(cache_path: str) -> Dict[str, MidiImprovedFeatures]:
             melody_corr=data[f"m_{idx}"].astype(np.float64),
             melody_contrast=data[f"c_{idx}"].astype(np.float64),
             weighted_dtw=data[f"d_{idx}"].astype(np.float64),
+            arpeggio_overlap=float(arp_ovs[idx]),
         )
     return out
