@@ -18,7 +18,7 @@ redzone-arrange/
 │   ├── pcm-worklet.js                # AudioWorklet モノラル PCM キャプチャ
 │   ├── worker.js                     # Web Worker（単一パスリサンプリング＋半リアルタイム/最終判定）
 │   ├── dsp.js                        # Pure JS DSP（窓付き sinc リサンプラ・STFT・帯域HPSS・CQTクロマ）
-│   ├── matcher.js                    # Pure JS Improved v3 照合器（共有FFT・ピーク窓・2系統DTW）
+│   ├── matcher.js                    # Pure JS Improved v4 照合器（All-Lag Block-Viterbi・2-for-1 FFT・復調DTW）
 │   ├── icons/icon{16,48,128}.png     # 拡張アイコン
 │   └── data/fingerprints.bin         # 52 曲 uint8 クロマ特徴量バイナリ (488 KB・MIDI 非同梱)
 ├── redzone_arrange/                  # 共通ライブラリパッケージ
@@ -28,10 +28,11 @@ redzone-arrange/
 │   ├── features.py                   # MIDI役割分類・トラック重み付け・局所コントラスト・音声特徴抽出
 │   ├── matching.py                   # 共有1D-FFT相互相関・無音耐性DTW・V3ランキング
 │   ├── fusion.py                     # 線形融合・RRF・正規化済み動的ゲート融合
-│   └── improved.py                   # 2段階同時FFT+マルチシフト2系統DTW・ピーク窓集約・タイムライン解析
-├── tests/                            # 軽量ユニットテスト（計17件・約0.5秒・音声I/O不要）
+│   └── improved.py                   # All-Lag Block-Viterbi 転調追跡＋マルチシフト復調2系統DTW・ピーク窓集約・タイムライン解析
+├── tests/                            # 軽量ユニットテスト（Python 19件・JS 5件・音声I/O不要）
 │   ├── test_core.py                  # リファクタリング基盤・FFT厳密一致・ラベル・融合・LOOCV検証
-│   └── test_improved.py              # 役割分類・局所コントラスト・マルチシフト・条件付きトリム・タイムライン検証
+│   ├── test_improved.py              # 役割分類・局所コントラスト・All-Lag Block-Viterbi 3回転調復元・タイムライン検証
+│   └── test_extension_js.mjs         # Pure JS リサンプラ (5 SR)・RZFP 読込・DTW無音耐性・6秒3回転調復元 (jsc 実行)
 ├── docs/                             # ドキュメント群
 │   ├── IMPROVEMENT_DESIGN.md         # 設計方針・アルゴリズム詳細・47曲ベンチマーク・失敗分析
 │   ├── ARCHITECTURE_AND_CHANGES.md   # 本ドキュメント（モジュール構成＆修正履歴）
@@ -86,16 +87,21 @@ redzone-arrange/
 4. `cfdb502`: DTW 無音フレーム `NaN` 修正・Z スコア上位クリップ解消・全 12 半音対応（7 曲で Top-1 `0.429 → 0.857` / 実質 `7/7`）
 5. `7e9d330`〜`2545528`: `.env*` 除外、`infer_label` タイブレーク修正、条件付きトリム・`mel+con` 並走・Stage 2 マルチシフト DTW・広域テンポ・部分/タイムライン解析追加（47 曲で MRR `0.915 → 0.919`）
 6. `4b5dd4e`〜`f104b0f`: ピーク窓超過集約＋Stage 2 局所コントラスト DTW を追加（47 曲で実質 Top-3 `93.6% → 95.7%`、MRR `0.919 → 0.926`）
+7. `289ad52`: ドキュメント群を `docs/` へ整理し、`README.md` / `docs/IMPROVEMENT_DESIGN.md` / `docs/ARCHITECTURE_AND_CHANGES.md` を整備
+8. `4895486`〜`69e3bd1`: 488 KB `RZFP v1` バイナリ書き出し (`export_fingerprints.py`)、Pure JS DSP＋照合器 (`extension/{dsp,matcher}.js`)、MV3 サイドパネル拡張機能（`activeTab` 連携・タブパススルー録音・タブ選択フォールバック・マイク・半リアルタイム更新）を実装
+9. Improved v4: Python・Pure JS 双方へ **All-Lag Block-Viterbi 転調追跡**・**Stage 2 復調 DTW**・**高確度転調表示フィルタ (`mod_gain >= 0.05`, `emit >= 0.35`)** を導入（47 曲実測 Top-1 `89.4% → 93.6%`・MRR `0.954` / JS 47 曲 `93.6%`・MRR `0.953`、6 秒 2 回転調 Top-1 `12.5% → 68.8%`、16 秒 3 回転調 `68.8% → 87.5%`）
 
 ---
 
 ## 4. テスト方針
 
-重い音声デコードや全曲ベンチマークを回さずにコアロジックの健全性を即座に確認できるよう、標準ライブラリ `unittest` ベースの軽量テスト（計 17 件・約 0.5 秒）を整備しています。
+重い音声デコードや全曲ベンチマークを回さずにコアロジックの健全性を即座に確認できるよう、Python 標準ライブラリ `unittest`（19 件・約 0.9 秒）と macOS 組み込み `jsc` 向けの Pure JS テスト（5 件）を整備しています。
 
 ```bash
 .venv/bin/python -B -m unittest discover -s tests -v
+/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc -m tests/test_extension_js.mjs
 ```
 
 - [tests/test_core.py](../tests/test_core.py)（7 件）: Top-K ベクトル化一致、共有 FFT 相関と `scipy.signal.correlate` の数値一致、既知シフト復元、`infer_label` 境界・YouTube ID・タイブレーク、融合シフト選択、動的ゲートのスケール不変性、RRF/LOOCV
-- [tests/test_improved.py](../tests/test_improved.py)（10 件）: 順不同トラック役割分類、局所コントラストによる静的 EQ 抑制、同一伴奏＋ノイズバースト環境での 1 位特定、外れ値耐性＆上位非クリップ、DTW 無音フレーム耐性、5 度シフト乗っ取り回復、条件付きトリム（`MAR-MAID` vs `RED ZONE`）、2 曲メドレータイムライン分割、ピーク窓による単一サビ救出、実 MIDI（`ILLUSION` vs `LUNATE`）分離度検証
+- [tests/test_improved.py](../tests/test_improved.py)（12 件）: 順不同トラック役割分類、局所コントラストによる静的 EQ 抑制、同一伴奏＋ノイズバースト環境での 1 位特定、外れ値耐性＆上位非クリップ、DTW 無音フレーム耐性、5 度シフト乗っ取り回復、条件付きトリム（`MAR-MAID` vs `RED ZONE`）、2 曲メドレータイムライン分割、ピーク窓による単一サビ救出、実 MIDI（`ILLUSION` vs `LUNATE`）分離度検証、ブロック相関と全尺 FFT の厳密一致（両向き）、長尺＆短尺 3 回転調の All-Lag Block-Viterbi＋復調 DTW 復元
+- [tests/test_extension_js.mjs](../tests/test_extension_js.mjs)（5 件）: 5 種類のサンプルレート（48k/44.1k/96k/22.05k/16kHz）からの抗折り返しリサンプリング音高検証、RZFP 52 曲読込、DTW 無音フレーム耐性、+4 半音移調復元、6 秒 3 回転調 `[0, 2, 4, -5]` の経路・1 位復元と区間復調一致検証
