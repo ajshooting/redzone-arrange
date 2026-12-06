@@ -1,5 +1,5 @@
 /**
- * Web Worker running Pure JS DSP + Improved v3 matching off the UI thread.
+ * Web Worker running Pure JS DSP + Improved v4 (modulation-resilient) matching off the UI thread.
  *
  * Sample-rate accuracy design:
  *   Incoming PCM chunks are stored contiguously at the native hardware sample rate

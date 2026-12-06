@@ -9,6 +9,8 @@
 
 import { TARGET_SR, extractAudioFeaturesJS, resampleToTarget } from "../extension/dsp.js";
 import {
+  applyPiecewiseShift,
+  compressShiftPath,
   matchFinal,
   matchPartial,
   parseFingerprints,
@@ -99,3 +101,59 @@ assert(partialRes[0].name === target.name && partialRes[0].shift === shift, `mat
 const finalRes = matchFinal(plantedFeat, db);
 assert(finalRes[0].name === target.name && finalRes[0].shift === shift, `matchFinal failed: ${JSON.stringify(finalRes[0])}`);
 print(`PASS: matchPartial & matchFinal recovered ${target.name} (+${shift} semitones, conf=${finalRes[0].confidence}%)`);
+
+// 5. Harsh 3-modulation 6-second recovery (0 -> +2 -> +4 -> -5 across 4 quarters)
+const modTarget = db.tracks.find((t) => t.name === "LUNATE ZONE") || db.tracks[1];
+const modShifts = [0, 2, 4, -5];
+const modLen = 128; // ~6s slice (4 exact 32-frame blocks)
+const modStart = Math.min(32, Math.max(0, modTarget.frames - modLen));
+const buildModSlice = (src, srcFrames, startOff, len, shifts) => {
+  const out = new Float32Array(12 * len);
+  const k = shifts.length;
+  for (let q = 0; q < k; q++) {
+    const s0 = Math.floor((q * len) / k);
+    const s1 = Math.floor(((q + 1) * len) / k);
+    const r = ((shifts[q] % 12) + 12) % 12;
+    for (let p = 0; p < 12; p++) {
+      const srcP = (p - r + 12) % 12;
+      for (let t = s0; t < s1; t++) {
+        out[p * len + t] = src[srcP * srcFrames + startOff + t];
+      }
+    }
+  }
+  return out;
+};
+const modFeat = {
+  allCorr: buildModSlice(modTarget.weighted, modTarget.frames, modStart, modLen, modShifts),
+  melodyCorr: buildModSlice(modTarget.melody, modTarget.frames, modStart, modLen, modShifts),
+  melodyContrast: buildModSlice(modTarget.contrast, modTarget.frames, modStart, modLen, modShifts),
+  dtwChroma: buildModSlice(modTarget.weighted, modTarget.frames, modStart, modLen, modShifts),
+  frames: modLen,
+  durationSec: modLen / 21.533203125,
+};
+const modPartial = matchPartial(modFeat, db);
+assert(
+  modPartial[0].name === modTarget.name,
+  `3-mod matchPartial expected ${modTarget.name}, got ${JSON.stringify(modPartial[0])}`
+);
+const modFinal = matchFinal(modFeat, db);
+assert(
+  modFinal[0].name === modTarget.name,
+  `3-mod matchFinal expected ${modTarget.name}, got ${JSON.stringify(modFinal[0])}`
+);
+assert(
+  JSON.stringify(modFinal[0].shiftPath) === JSON.stringify(modShifts),
+  `3-mod shiftPath mismatch: expected ${JSON.stringify(modShifts)}, got ${JSON.stringify(modFinal[0].shiftPath)}`
+);
+// Verify piecewise de-modulation recovers exact original chroma
+const demod = applyPiecewiseShift(modFeat.allCorr, modLen, modShifts, true);
+let maxDiff = 0.0;
+for (let p = 0; p < 12; p++) {
+  for (let t = 0; t < modLen; t++) {
+    const d = Math.abs(demod[p * modLen + t] - modTarget.weighted[p * modTarget.frames + modStart + t]);
+    if (d > maxDiff) maxDiff = d;
+  }
+}
+assert(maxDiff < 1e-6, `applyPiecewiseShift maxDiff=${maxDiff}`);
+assert(JSON.stringify(compressShiftPath([0, 0, 2, 2, 4])) === JSON.stringify([0, 2, 4]), "compressShiftPath failed");
+print(`PASS: 3-modulation 6s JS recovery (${modTarget.name}, path=${JSON.stringify(modFinal[0].shiftPath)}, conf=${modFinal[0].confidence}%)`);

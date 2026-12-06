@@ -1,13 +1,14 @@
 /**
- * Pure JavaScript port of the Improved v3 RED ZONE matcher.
+ * Pure JavaScript port of the Improved v4 RED ZONE matcher (modulation-resilient).
  *
- * Mirrors redzone_arrange/improved.py:
- *   - Compact RZFP v1 uint8 binary fingerprint loader
- *   - Shared 1D-FFT exact valid cross-correlation across all 12 semitones (-6..+5)
- *   - Joint 3-cue + mel+con parallel alignment + 4-quarter segment-robust verification
- *   - Confidence-weighted multi-window RRF + peak-window excess pooling
- *   - Stage 2 Top-K multi-shift 2-cue subsequence DTW (weighted_corr + melody_contrast)
- *   - Upper-tail-only (+3.0) MAD robust Z-score fusion + UI confidence estimation
+ * Mirrors redzone_arrange/improved.py with zero changes to RZFP v1 binary size:
+ *   - Compact RZFP v1 uint8 binary fingerprint loader (488 KB, 52 tracks)
+ *   - 2-for-1 real FFT/IFFT packing + frequency-domain cue fusion + per-query audio FFT cache
+ *   - Exact All-Lag Block-Viterbi DP over (~1.5s blocks x 12 semitones x all time lags L0)
+ *     for both joint 3-cue and melody+contrast cues + top-(K-1)-of-K burst robustness
+ *   - Modulation-aware confidence-weighted multi-window RRF + peak-window excess pooling
+ *   - Stage 2 Top-K multi-shift + piecewise de-modulated 2-cue subsequence DTW
+ *   - Upper-tail-only (+3.0) MAD robust Z-score fusion + UI confidence & shift-path output
  */
 
 import { POOLED_FPS, fftRadix2, nextPow2, normalizeFramewise } from "./dsp.js";
@@ -20,6 +21,13 @@ export const DEFAULT_CONFIG = Object.freeze({
   wContrast: 0.35,
   segmentRobustWeight: 0.35,
   nSegments: 4,
+  enableModulation: true,
+  modulationPenalty: 0.10,
+  modulationDisplayMinGain: 0.05,
+  modulationDisplayMinEmit: 0.35,
+  viterbiBlockFrames: 32,
+  viterbiMinBlocks: 3,
+  viterbiMaxBlocks: 8,
   shifts: ALL_SHIFTS,
   rates: [0.88, 0.92, 0.96, 1.0, 1.04, 1.08, 1.12],
   partialRates: [0.94, 1.0, 1.06],
@@ -30,14 +38,30 @@ export const DEFAULT_CONFIG = Object.freeze({
   windowRrfK: 12,
   stage2TopK: 14,
   stage2ShiftRadius: 1,
-  fuseWJoint: 0.25,
-  fuseWMelCon: 0.15,
-  fuseWWindow: 0.15,
-  fuseWPeakWindow: 0.15,
-  fuseWDtw: 0.18,
-  fuseWDtwContrast: 0.12,
+  fuseWJoint: 0.28,
+  fuseWMelCon: 0.14,
+  fuseWWindow: 0.18,
+  fuseWPeakWindow: 0.14,
+  fuseWDtw: 0.16,
+  fuseWDtwContrast: 0.10,
   outsideStage2Penalty: 1.5,
 });
+
+// Reusable FFT scratch buffers keyed by nFft to avoid GC churn inside hot loops.
+const fftScratchCache = new Map();
+
+function getFftScratch(nFft) {
+  let s = fftScratchCache.get(nFft);
+  if (s) return s;
+  s = {
+    rowRe: new Float64Array(nFft),
+    rowIm: new Float64Array(nFft),
+    zRe: new Float64Array(nFft),
+    zIm: new Float64Array(nFft),
+  };
+  fftScratchCache.set(nFft, s);
+  return s;
+}
 
 /**
  * Decode UTF-8 bytes without requiring browser TextDecoder (works in jsc too).
@@ -170,90 +194,480 @@ function getStretchedTrack(track, rate) {
 }
 
 /**
- * Compute 1D FFT of all 12 pitch rows padded to nFft.
- * Returns { re: Float64Array[12 * nFft], im: Float64Array[12 * nFft] }.
+ * Compute 1D FFT of all 12 real pitch rows [startFrame .. startFrame+len) padded to nFft,
+ * packing 2 real rows per complex FFT (exact 2x speedup, zero approximation).
  */
-function fftPitchRows(chroma, frames, nFft) {
+function fftPitchRowsSlice(chroma, totalFrames, nFft, startFrame = 0, len = totalFrames) {
   const re = new Float64Array(12 * nFft);
   const im = new Float64Array(12 * nFft);
-  const rowRe = new Float64Array(nFft);
-  const rowIm = new Float64Array(nFft);
+  const { rowRe, rowIm } = getFftScratch(nFft);
+  const mask = nFft - 1;
 
-  for (let p = 0; p < 12; p++) {
+  for (let pair = 0; pair < 6; pair++) {
+    const p0 = pair * 2;
+    const p1 = p0 + 1;
     rowRe.fill(0);
     rowIm.fill(0);
-    const srcOff = p * frames;
-    for (let t = 0; t < frames; t++) rowRe[t] = chroma[srcOff + t];
+    const off0 = p0 * totalFrames + startFrame;
+    const off1 = p1 * totalFrames + startFrame;
+    for (let t = 0; t < len; t++) {
+      rowRe[t] = chroma[off0 + t];
+      rowIm[t] = chroma[off1 + t];
+    }
     fftRadix2(rowRe, rowIm, false);
-    const dstOff = p * nFft;
-    re.set(rowRe, dstOff);
-    im.set(rowIm, dstOff);
+
+    const dst0 = p0 * nFft;
+    const dst1 = p1 * nFft;
+    for (let k = 0; k < nFft; k++) {
+      const kNeg = (nFft - k) & mask;
+      const rk = rowRe[k];
+      const ik = rowIm[k];
+      const rn = rowRe[kNeg];
+      const ineg = rowIm[kNeg];
+      re[dst0 + k] = 0.5 * (rk + rn);
+      im[dst0 + k] = 0.5 * (ik - ineg);
+      re[dst1 + k] = 0.5 * (ik + ineg);
+      im[dst1 + k] = 0.5 * (rn - rk);
+    }
   }
   return { re, im };
 }
 
+function makeBlockEdges(shortLen, nBlocks) {
+  const edges = new Int32Array(nBlocks + 1);
+  for (let i = 0; i <= nBlocks; i++) {
+    edges[i] = Math.floor((i * shortLen) / nBlocks);
+  }
+  edges[nBlocks] = shortLen;
+  return edges;
+}
+
+function chooseBlockCount(shortLen, cfg, maxBlocksOverride = null) {
+  if (!cfg.enableModulation || shortLen < 18) return 1;
+  const maxB = maxBlocksOverride !== null ? maxBlocksOverride : cfg.viterbiMaxBlocks;
+  const maxFeasible = Math.max(1, Math.floor(shortLen / 6));
+  const target = Math.round(shortLen / Math.max(cfg.viterbiBlockFrames, 1));
+  return Math.max(
+    Math.min(cfg.viterbiMinBlocks, maxFeasible),
+    Math.min(maxB, maxFeasible, target)
+  );
+}
+
 /**
- * Compute exact valid cross-correlation curves for all requested pitch shifts via shared 1D FFT.
- * Matches Python `corr_curves_2d_all_shifts`.
+ * Retrieve or compute cached full-audio or per-block audio FFTs for a given (nFft, nBlocks).
+ * Eliminates ~98% of redundant audio FFTs across the 52 tracks x 7 rates.
  */
-function corrCurvesAllShifts(audioCh, ta, midiCh, tm, shifts) {
+function getCachedAudioFft(audioFeat, nFft, nBlocks, isLong, cache) {
+  const key = isLong ? nFft * 64 : nFft * 64 + nBlocks;
+  let hit = cache.get(key);
+  if (hit) return hit;
+
+  const ta = audioFeat.frames;
+  if (isLong) {
+    hit = {
+      all: fftPitchRowsSlice(audioFeat.allCorr, ta, nFft, 0, ta),
+      mel: fftPitchRowsSlice(audioFeat.melodyCorr, ta, nFft, 0, ta),
+      con: fftPitchRowsSlice(audioFeat.melodyContrast, ta, nFft, 0, ta),
+    };
+  } else {
+    const edges = makeBlockEdges(ta, nBlocks);
+    const blocks = new Array(nBlocks);
+    for (let q = 0; q < nBlocks; q++) {
+      const s0 = edges[q];
+      const bl = edges[q + 1] - s0;
+      blocks[q] = {
+        s0,
+        bl,
+        all: fftPitchRowsSlice(audioFeat.allCorr, ta, nFft, s0, bl),
+        mel: fftPitchRowsSlice(audioFeat.melodyCorr, ta, nFft, s0, bl),
+        con: fftPitchRowsSlice(audioFeat.melodyContrast, ta, nFft, s0, bl),
+      };
+    }
+    hit = { edges, blocks };
+  }
+  cache.set(key, hit);
+  return hit;
+}
+
+/**
+ * Compute exact per-block emission tensors E_joint, E_mc, E_all across ALL global lags L0
+ * using 2-for-1 complex IFFT packing (Z = specAll + i * specMc -> 1 IFFT per block x shift).
+ *
+ * Layout: Float32Array indexed as ((q * nShifts + si) * nValid + lag).
+ */
+function blockCorrJointAndMc(audioFeat, st, nBlocks, cfg, audioFftCache) {
+  const ta = audioFeat.frames;
+  const tm = st.frames;
   const shortLen = Math.min(ta, tm);
   const longLen = Math.max(ta, tm);
   const midiShorter = tm <= ta;
+  const shifts = cfg.shifts;
+  const nShifts = shifts.length;
 
-  if (shortLen < 4) {
-    const empty = new Float32Array(1);
-    const curves = new Map();
-    for (const s of shifts) curves.set(s, empty);
-    return { curves, midiShorter, nValid: 1 };
+  if (shortLen < 4 || nShifts === 0) {
+    const z = new Float32Array(Math.max(nShifts, 1));
+    return {
+      eJoint: z,
+      eMc: z,
+      eAll: z,
+      blens: Int32Array.from([Math.max(shortLen, 1)]),
+      nBlocks: 1,
+      nValid: 1,
+      midiShorter,
+    };
   }
 
   const nValid = longLen - shortLen + 1;
   const nFft = nextPow2(longLen);
-  const invLen = 1.0 / shortLen;
+  const edges = makeBlockEdges(shortLen, nBlocks);
+  const blens = new Int32Array(nBlocks);
+  for (let q = 0; q < nBlocks; q++) blens[q] = edges[q + 1] - edges[q];
 
-  const fLong = midiShorter ? fftPitchRows(audioCh, ta, nFft) : fftPitchRows(midiCh, tm, nFft);
-  const fShort = midiShorter ? fftPitchRows(midiCh, tm, nFft) : fftPitchRows(audioCh, ta, nFft);
-
-  const specRe = new Float64Array(nFft);
-  const specIm = new Float64Array(nFft);
-  const curves = new Map();
-
-  for (let si = 0; si < shifts.length; si++) {
-    const shift = shifts[si];
-    const r = ((shift % 12) + 12) % 12;
-    specRe.fill(0);
-    specIm.fill(0);
-
-    for (let p = 0; p < 12; p++) {
-      const pLong = midiShorter ? p : (p - r + 12) % 12;
-      const pShort = midiShorter ? (p - r + 12) % 12 : p;
-      const lOff = pLong * nFft;
-      const sOff = pShort * nFft;
-
-      // fLong * conj(fShort) = (lr + i*li) * (sr - i*si)
-      for (let k = 0; k < nFft; k++) {
-        const lr = fLong.re[lOff + k];
-        const li = fLong.im[lOff + k];
-        const sr = fShort.re[sOff + k];
-        const siVal = fShort.im[sOff + k];
-        specRe[k] += lr * sr + li * siVal;
-        specIm[k] += li * sr - lr * siVal;
-      }
+  let longFft;
+  let shortBlocks;
+  if (midiShorter) {
+    longFft = getCachedAudioFft(audioFeat, nFft, nBlocks, true, audioFftCache);
+    shortBlocks = new Array(nBlocks);
+    for (let q = 0; q < nBlocks; q++) {
+      const s0 = edges[q];
+      const bl = blens[q];
+      shortBlocks[q] = {
+        s0,
+        bl,
+        all: fftPitchRowsSlice(st.weighted, tm, nFft, s0, bl),
+        mel: fftPitchRowsSlice(st.melody, tm, nFft, s0, bl),
+        con: fftPitchRowsSlice(st.contrast, tm, nFft, s0, bl),
+      };
     }
-
-    fftRadix2(specRe, specIm, true);
-    const curve = new Float32Array(nValid);
-    for (let t = 0; t < nValid; t++) {
-      let v = specRe[t] * invLen;
-      if (v > 1.0) v = 1.0;
-      else if (v < -1.0) v = -1.0;
-      curve[t] = v;
-    }
-    curves.set(shift, curve);
+  } else {
+    longFft = {
+      all: fftPitchRowsSlice(st.weighted, tm, nFft, 0, tm),
+      mel: fftPitchRowsSlice(st.melody, tm, nFft, 0, tm),
+      con: fftPitchRowsSlice(st.contrast, tm, nFft, 0, tm),
+    };
+    shortBlocks = getCachedAudioFft(audioFeat, nFft, nBlocks, false, audioFftCache).blocks;
   }
 
-  return { curves, midiShorter, nValid };
+  const wMcRaw = cfg.wMel + cfg.wContrast;
+  const wMcDenom = Math.max(wMcRaw, 1e-8);
+  const wmN = cfg.wMel / wMcDenom;
+  const wcN = cfg.wContrast / wMcDenom;
+  const wSum = Math.max(cfg.wAll + wMcRaw, 1e-8);
+  const invWSum = 1.0 / wSum;
+
+  const totalSize = nBlocks * nShifts * nValid;
+  const eAll = new Float32Array(totalSize);
+  const eMc = new Float32Array(totalSize);
+  const eJoint = new Float32Array(totalSize);
+
+  const { zRe, zIm } = getFftScratch(nFft);
+  const laRe = longFft.all.re;
+  const laIm = longFft.all.im;
+  const lmRe = longFft.mel.re;
+  const lmIm = longFft.mel.im;
+  const lcRe = longFft.con.re;
+  const lcIm = longFft.con.im;
+
+  for (let q = 0; q < nBlocks; q++) {
+    const blk = shortBlocks[q];
+    const s0 = blk.s0;
+    const invB = 1.0 / Math.max(blk.bl, 1);
+    const saRe = blk.all.re;
+    const saIm = blk.all.im;
+    const smRe = blk.mel.re;
+    const smIm = blk.mel.im;
+    const scRe = blk.con.re;
+    const scIm = blk.con.im;
+    const qOff = q * nShifts * nValid;
+
+    for (let si = 0; si < nShifts; si++) {
+      const r = ((shifts[si] % 12) + 12) % 12;
+      zRe.fill(0);
+      zIm.fill(0);
+
+      // Accumulate Z[k] = specAll[k] + i * specMc[k] directly across 12 pitch classes.
+      for (let p = 0; p < 12; p++) {
+        const pLong = midiShorter ? p : (p - r + 12) % 12;
+        const pShort = midiShorter ? (p - r + 12) % 12 : p;
+        const lOff = pLong * nFft;
+        const sOff = pShort * nFft;
+
+        for (let k = 0; k < nFft; k++) {
+          const lk = lOff + k;
+          const sk = sOff + k;
+
+          const lrA = laRe[lk];
+          const liA = laIm[lk];
+          const srA = saRe[sk];
+          const siA = saIm[sk];
+          const allRe = lrA * srA + liA * siA;
+          const allIm = liA * srA - lrA * siA;
+
+          const lrM = lmRe[lk];
+          const liM = lmIm[lk];
+          const srM = smRe[sk];
+          const siM = smIm[sk];
+
+          const lrC = lcRe[lk];
+          const liC = lcIm[lk];
+          const srC = scRe[sk];
+          const siC = scIm[sk];
+
+          const mcRe = wmN * (lrM * srM + liM * siM) + wcN * (lrC * srC + liC * siC);
+          const mcIm = wmN * (liM * srM - lrM * siM) + wcN * (liC * srC - lrC * siC);
+
+          zRe[k] += allRe - mcIm;
+          zIm[k] += allIm + mcRe;
+        }
+      }
+
+      // Single IFFT yields exact E_all in zRe and exact E_mc in zIm!
+      fftRadix2(zRe, zIm, true);
+      const dstOff = qOff + si * nValid;
+      for (let t = 0; t < nValid; t++) {
+        let va = zRe[s0 + t] * invB;
+        if (va > 1.0) va = 1.0;
+        else if (va < -1.0) va = -1.0;
+
+        let vm = zIm[s0 + t] * invB;
+        if (vm > 1.0) vm = 1.0;
+        else if (vm < -1.0) vm = -1.0;
+
+        eAll[dstOff + t] = va;
+        eMc[dstOff + t] = vm;
+        eJoint[dstOff + t] = (cfg.wAll * va + wMcRaw * vm) * invWSum;
+      }
+    }
+  }
+
+  return { eJoint, eMc, eAll, blens, nBlocks, nValid, midiShorter };
+}
+
+function filterConfirmedShiftPath(pathShifts, pathEmits, domShift, modGain, minGain, minEmit) {
+  if (modGain < minGain) return [domShift];
+  const kept = [];
+  for (let q = 0; q < pathShifts.length; q++) {
+    if (pathEmits[q] >= minEmit) kept.push(pathShifts[q]);
+  }
+  if (kept.length === 0) return [domShift];
+  return compressShiftPath(kept);
+}
+
+/**
+ * Exact Viterbi DP across all global time lags L0 simultaneously.
+ */
+function viterbiAllLags(
+  E,
+  nBlocks,
+  shifts,
+  nValid,
+  penalty,
+  useSegmentRobust = false,
+  segmentRobustWeight = 0.35,
+  backtrack = true,
+  minDisplayGain = 0.05,
+  minDisplayEmit = 0.35
+) {
+  const nShifts = shifts.length;
+  const strideQ = nShifts * nValid;
+
+  if (nBlocks === 1) {
+    let bestVal = -1e9;
+    let bestSi = 0;
+    let bestLag = 0;
+    for (let si = 0; si < nShifts; si++) {
+      const off = si * nValid;
+      for (let lag = 0; lag < nValid; lag++) {
+        const v = E[off + lag];
+        if (v > bestVal) {
+          bestVal = v;
+          bestSi = si;
+          bestLag = lag;
+        }
+      }
+    }
+    const sh = shifts[bestSi];
+    return { score: bestVal, dominantShift: sh, bestLag, pathShifts: [sh], confirmedPath: [sh], modGain: 0.0 };
+  }
+
+  let dp = new Float64Array(strideQ);
+  let nextDp = new Float64Array(strideQ);
+  for (let i = 0; i < strideQ; i++) dp[i] = E[i];
+
+  const back = backtrack ? new Int8Array(nBlocks * strideQ) : null;
+  if (back) {
+    for (let si = 0; si < nShifts; si++) {
+      const off = si * nValid;
+      for (let lag = 0; lag < nValid; lag++) back[off + lag] = si;
+    }
+  }
+
+  const bestPrevVal = new Float64Array(nValid);
+  const bestPrevIdx = new Int8Array(nValid);
+
+  for (let q = 1; q < nBlocks; q++) {
+    // 1. Best previous shift per lag
+    for (let lag = 0; lag < nValid; lag++) {
+      let bv = dp[lag];
+      let bi = 0;
+      for (let si = 1; si < nShifts; si++) {
+        const v = dp[si * nValid + lag];
+        if (v > bv) {
+          bv = v;
+          bi = si;
+        }
+      }
+      bestPrevVal[lag] = bv - penalty;
+      bestPrevIdx[lag] = bi;
+    }
+
+    // 2. DP update (stay vs jump)
+    const qOff = q * strideQ;
+    for (let si = 0; si < nShifts; si++) {
+      const sOff = si * nValid;
+      const eOff = qOff + sOff;
+      for (let lag = 0; lag < nValid; lag++) {
+        const stayVal = dp[sOff + lag];
+        const jumpVal = bestPrevVal[lag];
+        if (stayVal >= jumpVal) {
+          nextDp[sOff + lag] = E[eOff + lag] + stayVal;
+          if (back) back[eOff + lag] = si;
+        } else {
+          nextDp[sOff + lag] = E[eOff + lag] + jumpVal;
+          if (back) back[eOff + lag] = bestPrevIdx[lag];
+        }
+      }
+    }
+    const tmp = dp;
+    dp = nextDp;
+    nextDp = tmp;
+  }
+
+  let bestTotal = -1e9;
+  let lastSi = 0;
+  let bestLag = 0;
+  for (let si = 0; si < nShifts; si++) {
+    const sOff = si * nValid;
+    for (let lag = 0; lag < nValid; lag++) {
+      const v = dp[sOff + lag];
+      if (v > bestTotal) {
+        bestTotal = v;
+        lastSi = si;
+        bestLag = lag;
+      }
+    }
+  }
+
+  const rawScore = bestTotal / nBlocks;
+  if (!back) {
+    const sh = shifts[lastSi];
+    return { score: rawScore, dominantShift: sh, bestLag, pathShifts: [sh], confirmedPath: [sh], modGain: 0.0 };
+  }
+
+  // Backtrack along winning lag only: O(nBlocks)
+  const pathIdx = new Int8Array(nBlocks);
+  let curr = lastSi;
+  for (let q = nBlocks - 1; q >= 0; q--) {
+    pathIdx[q] = curr;
+    curr = back[q * strideQ + curr * nValid + bestLag];
+  }
+
+  const pathShifts = new Array(nBlocks);
+  const pathEmits = new Array(nBlocks);
+  let nSwitches = 0;
+  const shiftWeight = new Map();
+
+  for (let q = 0; q < nBlocks; q++) {
+    const si = pathIdx[q];
+    const sh = shifts[si];
+    const em = E[q * strideQ + si * nValid + bestLag];
+    pathShifts[q] = sh;
+    pathEmits[q] = em;
+    if (q > 0 && si !== pathIdx[q - 1]) nSwitches++;
+    shiftWeight.set(sh, (shiftWeight.get(sh) || 0.0) + Math.max(em, 0.0) + 1e-6);
+  }
+
+  // Compare Viterbi path against best constant-shift mean at the same winning lag
+  let bestConst = -1e9;
+  for (let si = 0; si < nShifts; si++) {
+    let acc = 0.0;
+    const sOff = si * nValid + bestLag;
+    for (let q = 0; q < nBlocks; q++) acc += E[q * strideQ + sOff];
+    const mean = acc / nBlocks;
+    if (mean > bestConst) bestConst = mean;
+  }
+  const modGain = Math.max(0.0, rawScore - bestConst);
+
+  let domShift = pathShifts[0];
+  let bestW = -1;
+  for (const [sh, w] of shiftWeight.entries()) {
+    if (w > bestW) {
+      bestW = w;
+      domShift = sh;
+    }
+  }
+
+  const confirmedPath = filterConfirmedShiftPath(
+    pathShifts,
+    pathEmits,
+    domShift,
+    modGain,
+    minDisplayGain,
+    minDisplayEmit
+  );
+
+  let finalScore = rawScore;
+  if (useSegmentRobust && segmentRobustWeight > 0.0 && nBlocks >= 3) {
+    const sortedEmits = pathEmits.slice().sort((a, b) => a - b);
+    let sum = 0.0;
+    for (let i = 1; i < sortedEmits.length; i++) sum += sortedEmits[i];
+    const robEmit = sum / (sortedEmits.length - 1);
+    const robScore = robEmit - (penalty * nSwitches) / nBlocks;
+    finalScore = (1.0 - segmentRobustWeight) * rawScore + segmentRobustWeight * robScore;
+  }
+
+  return { score: finalScore, dominantShift: domShift, bestLag, pathShifts, confirmedPath, modGain };
+}
+
+/**
+ * Compress consecutive identical shifts: e.g. [0, 0, 2, 2, 4] -> [0, 2, 4].
+ */
+export function compressShiftPath(pathShifts) {
+  if (!pathShifts || pathShifts.length === 0) return [];
+  const out = [pathShifts[0]];
+  for (let i = 1; i < pathShifts.length; i++) {
+    if (pathShifts[i] !== out[out.length - 1]) out.push(pathShifts[i]);
+  }
+  return out;
+}
+
+/**
+ * Apply per-block circular pitch shifts to pitch-major chroma [12 * totalFrames].
+ * Used by Stage 2 DTW to de-modulate multi-key clips along the recovered Viterbi path.
+ */
+export function applyPiecewiseShift(chroma, totalFrames, blockShifts, negate = false) {
+  const nBlocks = blockShifts.length;
+  if (nBlocks <= 1 || totalFrames === 0) return chroma;
+
+  const out = new Float32Array(12 * totalFrames);
+  const edges = makeBlockEdges(totalFrames, nBlocks);
+
+  for (let q = 0; q < nBlocks; q++) {
+    const s0 = edges[q];
+    const s1 = edges[q + 1];
+    if (s1 <= s0) continue;
+    const sh = negate ? -blockShifts[q] : blockShifts[q];
+    const r = ((sh % 12) + 12) % 12;
+    for (let p = 0; p < 12; p++) {
+      const srcP = (p - r + 12) % 12;
+      const srcOff = srcP * totalFrames;
+      const dstOff = p * totalFrames;
+      for (let t = s0; t < s1; t++) {
+        out[dstOff + t] = chroma[srcOff + t];
+      }
+    }
+  }
+  return out;
 }
 
 function segmentRobustScore(audioFeat, mStretched, shift, lag, midiShorter, cfg) {
@@ -307,17 +721,25 @@ function segmentRobustScore(audioFeat, mStretched, shift, lag, midiShorter, cfg)
 }
 
 /**
- * Shared-FFT multi-cue alignment returning joint, mel+con, and all-chroma peaks.
+ * Shared-FFT All-Lag Block-Viterbi alignment returning joint, mel+con, all-chroma, and shift path.
  */
-function jointCorrDetails(audioFeat, track, cfg, rates, useSegmentRobust) {
-  const wSum = Math.max(cfg.wAll + cfg.wMel + cfg.wContrast, 1e-8);
-  const wMcSum = Math.max(cfg.wMel + cfg.wContrast, 1e-8);
-
+function jointCorrDetails(
+  audioFeat,
+  track,
+  cfg,
+  rates,
+  useSegmentRobust,
+  audioFftCache,
+  maxBlocksOverride = null
+) {
   let bestJoint = -1e9;
   let bestJointShift = 0;
-  let bestLag = 0;
-  let bestRateObj = null;
+  let bestJointPath = [0];
+  let bestConfirmedPath = [0];
+  let bestModGain = 0.0;
   let bestMidiShorter = true;
+  let bestFixedLag = 0;
+  let bestFixedRateObj = null;
 
   let bestMc = -1e9;
   let bestMcShift = 0;
@@ -326,66 +748,98 @@ function jointCorrDetails(audioFeat, track, cfg, rates, useSegmentRobust) {
   let bestAllShift = 0;
 
   const ta = audioFeat.frames;
+  const shifts = cfg.shifts;
+  const nShifts = shifts.length;
+
   for (let ri = 0; ri < rates.length; ri++) {
     const st = getStretchedTrack(track, rates[ri]);
     const tm = st.frames;
+    const nBlocks = chooseBlockCount(Math.min(ta, tm), cfg, maxBlocksOverride);
 
-    const rAll = corrCurvesAllShifts(audioFeat.allCorr, ta, st.weighted, tm, cfg.shifts);
-    const rMel = corrCurvesAllShifts(audioFeat.melodyCorr, ta, st.melody, tm, cfg.shifts);
-    const rCon = corrCurvesAllShifts(audioFeat.melodyContrast, ta, st.contrast, tm, cfg.shifts);
-    const nValid = rAll.nValid;
+    const { eJoint, eMc, eAll, blens, nValid, midiShorter } = blockCorrJointAndMc(
+      audioFeat,
+      st,
+      nBlocks,
+      cfg,
+      audioFftCache
+    );
 
-    for (let si = 0; si < cfg.shifts.length; si++) {
-      const shift = cfg.shifts[si];
-      const ca = rAll.curves.get(shift);
-      const cm = rMel.curves.get(shift);
-      const cc = rCon.curves.get(shift);
+    // 1. All-Lag Block-Viterbi on joint cues
+    const vj = viterbiAllLags(
+      eJoint,
+      nBlocks,
+      shifts,
+      nValid,
+      cfg.modulationPenalty,
+      useSegmentRobust && nBlocks >= 3,
+      cfg.segmentRobustWeight,
+      true,
+      cfg.modulationDisplayMinGain ?? 0.05,
+      cfg.modulationDisplayMinEmit ?? 0.35
+    );
+    if (vj.score > bestJoint) {
+      bestJoint = vj.score;
+      bestJointShift = vj.dominantShift;
+      bestJointPath = vj.pathShifts;
+      bestConfirmedPath = vj.confirmedPath;
+      bestModGain = vj.modGain;
+      bestMidiShorter = midiShorter;
+      bestFixedLag = vj.bestLag;
+      if (nBlocks === 1) bestFixedRateObj = st;
+    }
 
-      let maxJoint = -1e9;
-      let argLag = 0;
-      let maxMc = -1e9;
+    // 2. All-Lag Block-Viterbi on melody+contrast cues
+    const vmc = viterbiAllLags(
+      eMc,
+      nBlocks,
+      shifts,
+      nValid,
+      cfg.modulationPenalty,
+      false,
+      0.0,
+      false
+    );
+    if (vmc.score > bestMc) {
+      bestMc = vmc.score;
+      bestMcShift = vmc.dominantShift;
+    }
+
+    // 3. Fixed-shift all-chroma peak (weighted mean across blocks = exact full-clip corr)
+    let totalB = 0;
+    for (let q = 0; q < nBlocks; q++) totalB += blens[q];
+    const invTotalB = 1.0 / Math.max(totalB, 1);
+    const strideQ = nShifts * nValid;
+
+    for (let si = 0; si < nShifts; si++) {
+      const sOff = si * nValid;
       let maxA = -1e9;
-
-      for (let t = 0; t < nValid; t++) {
-        const aVal = ca[t];
-        const mVal = cm[t];
-        const cVal = cc[t];
-
-        const jVal = (cfg.wAll * aVal + cfg.wMel * mVal + cfg.wContrast * cVal) / wSum;
-        if (jVal > maxJoint) {
-          maxJoint = jVal;
-          argLag = t;
+      for (let lag = 0; lag < nValid; lag++) {
+        let acc = 0.0;
+        for (let q = 0; q < nBlocks; q++) {
+          acc += blens[q] * eAll[q * strideQ + sOff + lag];
         }
-        const mcVal = (cfg.wMel * mVal + cfg.wContrast * cVal) / wMcSum;
-        if (mcVal > maxMc) maxMc = mcVal;
-        if (aVal > maxA) maxA = aVal;
-      }
-
-      if (maxJoint > bestJoint) {
-        bestJoint = maxJoint;
-        bestJointShift = shift;
-        bestLag = argLag;
-        bestRateObj = st;
-        bestMidiShorter = rAll.midiShorter;
-      }
-      if (maxMc > bestMc) {
-        bestMc = maxMc;
-        bestMcShift = shift;
+        const v = acc * invTotalB;
+        if (v > maxA) maxA = v;
       }
       if (maxA > bestAll) {
         bestAll = maxA;
-        bestAllShift = shift;
+        bestAllShift = shifts[si];
       }
     }
   }
 
   let finalJoint = bestJoint;
-  if (useSegmentRobust && bestRateObj && cfg.segmentRobustWeight > 0.0) {
+  if (
+    !cfg.enableModulation &&
+    useSegmentRobust &&
+    bestFixedRateObj &&
+    cfg.segmentRobustWeight > 0.0
+  ) {
     const segScore = segmentRobustScore(
       audioFeat,
-      bestRateObj,
+      bestFixedRateObj,
       bestJointShift,
-      bestLag,
+      bestFixedLag,
       bestMidiShorter,
       cfg
     );
@@ -399,6 +853,10 @@ function jointCorrDetails(audioFeat, track, cfg, rates, useSegmentRobust) {
     melConScore: bestMc,
     melConShift: bestMcShift,
     allShift: bestAllShift,
+    modulationShifts: bestJointPath,
+    confirmedShiftPath: bestConfirmedPath,
+    modulationGain: bestModGain,
+    midiShorter: bestMidiShorter,
   };
 }
 
@@ -464,9 +922,10 @@ function windowVoteAndPeak(audioFeat, tracks, cfg) {
   let totalConf = 0.0;
 
   for (const wf of windows) {
+    const winFftCache = new Map();
     const scored = [];
     for (let i = 0; i < nTracks; i++) {
-      const res = jointCorrDetails(wf, tracks[i], cfg, cfg.windowRates, false);
+      const res = jointCorrDetails(wf, tracks[i], cfg, cfg.windowRates, false, winFftCache, 3);
       const sim = 0.65 * res.jointScore + 0.35 * res.melConScore;
       scored.push([i, sim]);
     }
@@ -645,7 +1104,7 @@ function collectStage2Shifts(res, radius, allowedSet) {
     offsets.push(-step, step);
   }
   for (const d of offsets) {
-    const s = (((res.jointShift + d + 6) % 12) + 12) % 12 - 6;
+    const s = ((((res.jointShift + d + 6) % 12) + 12) % 12) - 6;
     if (allowedSet.has(s) && !shifts.includes(s)) shifts.push(s);
   }
   for (const extra of [res.melConShift, res.allShift]) {
@@ -660,7 +1119,6 @@ function collectStage2Shifts(res, radius, allowedSet) {
  */
 function attachConfidence(ranked) {
   if (ranked.length === 0) return ranked;
-  // Softmax-like relative probability over top-10 inverted Z-scores with margin scaling
   const topSlice = ranked.slice(0, Math.min(10, ranked.length));
   const best = topSlice[0].score;
   const temp = 0.85;
@@ -671,7 +1129,6 @@ function attachConfidence(ranked) {
     return e;
   });
 
-  // Also scale by absolute strength of #1 (-best Z magnitude) so pure silence shows low confidence.
   const absStrength = Math.max(0.0, Math.min(1.0, (-best - 0.8) / 3.2));
 
   return ranked.map((r, i) => {
@@ -682,8 +1139,8 @@ function attachConfidence(ranked) {
 }
 
 /**
- * Fast semi-realtime Stage 1 matching for incremental updates while recording.
- * Runs in ~30-60 ms on 52 tracks (3 tempo rates, no DTW).
+ * Fast semi-realtime Stage 1 modulation-aware matching for incremental updates while recording.
+ * Uses 3 tempo rates + up to 4 Viterbi blocks (2-for-1 FFT packed + audio FFT cached).
  */
 export function matchPartial(audioFeat, db, cfg = DEFAULT_CONFIG) {
   const tracks = db.tracks;
@@ -691,9 +1148,18 @@ export function matchPartial(audioFeat, db, cfg = DEFAULT_CONFIG) {
   const jointRaw = new Float64Array(n);
   const mcRaw = new Float64Array(n);
   const details = new Array(n);
+  const audioFftCache = new Map();
 
   for (let i = 0; i < n; i++) {
-    const res = jointCorrDetails(audioFeat, tracks[i], cfg, cfg.partialRates, true);
+    const res = jointCorrDetails(
+      audioFeat,
+      tracks[i],
+      cfg,
+      cfg.partialRates,
+      true,
+      audioFftCache,
+      4
+    );
     details[i] = res;
     jointRaw[i] = res.jointScore;
     mcRaw[i] = res.melConScore;
@@ -706,11 +1172,13 @@ export function matchPartial(audioFeat, db, cfg = DEFAULT_CONFIG) {
   for (let i = 0; i < n; i++) {
     const score = 0.62 * zJoint[i] + 0.38 * zMc[i];
     const shift = zMc[i] < zJoint[i] ? details[i].melConShift : details[i].jointShift;
+    const shiftPath = details[i].confirmedShiftPath;
     ranked.push({
       name: tracks[i].name,
       filename: tracks[i].filename,
       score,
       shift,
+      shiftPath,
       similarity: jointRaw[i],
     });
   }
@@ -719,20 +1187,22 @@ export function matchPartial(audioFeat, db, cfg = DEFAULT_CONFIG) {
 }
 
 /**
- * Full Improved v3 two-stage matching (Stage 1 FFT + Stage 1b window/peak + Stage 2 2-cue DTW).
+ * Full Improved v4 two-stage modulation-aware matching:
+ * Stage 1 All-Lag Block-Viterbi + Stage 1b window/peak + Stage 2 multi-shift & de-modulated DTW.
  */
 export function matchFinal(audioFeat, db, cfg = DEFAULT_CONFIG) {
   const tracks = db.tracks;
   const n = tracks.length;
   if (n === 0) return [];
 
-  // Stage 1: Full-rate grid shared-FFT joint + mel+con alignment
+  // Stage 1: Full-rate grid All-Lag Block-Viterbi joint + mel+con alignment
   const jointRaw = new Float64Array(n);
   const mcRaw = new Float64Array(n);
   const details = new Array(n);
+  const audioFftCache = new Map();
 
   for (let i = 0; i < n; i++) {
-    const res = jointCorrDetails(audioFeat, tracks[i], cfg, cfg.rates, true);
+    const res = jointCorrDetails(audioFeat, tracks[i], cfg, cfg.rates, true, audioFftCache);
     details[i] = res;
     jointRaw[i] = res.jointScore;
     mcRaw[i] = res.melConScore;
@@ -774,7 +1244,7 @@ export function matchFinal(audioFeat, db, cfg = DEFAULT_CONFIG) {
   preOrder.sort((a, b) => a[1] - b[1]);
   const shortlist = preOrder.slice(0, Math.min(cfg.stage2TopK, n)).map((x) => x[0]);
 
-  // Stage 2: Targeted multi-shift 2-cue DTW on top-K shortlist
+  // Stage 2: Targeted multi-shift + de-modulated 2-cue DTW on top-K shortlist
   const dtwMap = new Map();
   const dtwConMap = new Map();
   const dtwShiftMap = new Map();
@@ -815,6 +1285,43 @@ export function matchFinal(audioFeat, db, cfg = DEFAULT_CONFIG) {
           }
         }
       }
+
+      // Piecewise de-modulated DTW when Viterbi detected mid-clip modulation
+      const path = res.modulationShifts;
+      const compressed = compressShiftPath(path);
+      if (cfg.enableModulation && compressed.length > 1) {
+        const dtwModReg = 0.015 * (compressed.length - 1);
+        if (res.midiShorter) {
+          if (cfg.fuseWDtw > 0) {
+            const mDtwMod = applyPiecewiseShift(tr.weighted, tr.frames, path, false);
+            const scM = subseqDtwScore(audioFeat.dtwChroma, audioFeat.frames, mDtwMod, tr.frames, 0) + dtwModReg;
+            if (scM < bestDtw) {
+              bestDtw = scM;
+              bestSh = res.jointShift;
+            }
+          }
+          if (cfg.fuseWDtwContrast > 0) {
+            const mConMod = applyPiecewiseShift(tr.contrast, tr.frames, path, false);
+            const scCm = subseqDtwScore(audioFeat.melodyContrast, audioFeat.frames, mConMod, tr.frames, 0) + dtwModReg;
+            if (scCm < bestConDtw) bestConDtw = scCm;
+          }
+        } else {
+          if (cfg.fuseWDtw > 0) {
+            const aDtwDemod = applyPiecewiseShift(audioFeat.dtwChroma, audioFeat.frames, path, true);
+            const scM = subseqDtwScore(aDtwDemod, audioFeat.frames, tr.weighted, tr.frames, 0) + dtwModReg;
+            if (scM < bestDtw) {
+              bestDtw = scM;
+              bestSh = res.jointShift;
+            }
+          }
+          if (cfg.fuseWDtwContrast > 0) {
+            const aConDemod = applyPiecewiseShift(audioFeat.melodyContrast, audioFeat.frames, path, true);
+            const scCm = subseqDtwScore(aConDemod, audioFeat.frames, tr.contrast, tr.frames, 0) + dtwModReg;
+            if (scCm < bestConDtw) bestConDtw = scCm;
+          }
+        }
+      }
+
       dtwVals.push(bestDtw);
       dtwConVals.push(bestConDtw);
       dtwShiftMap.set(idx, bestSh);
@@ -853,12 +1360,14 @@ export function matchFinal(audioFeat, db, cfg = DEFAULT_CONFIG) {
       : zMc[i] < zJoint[i]
       ? details[i].melConShift
       : details[i].jointShift;
+    const shiftPath = details[i].confirmedShiftPath;
 
     ranked.push({
       name: tracks[i].name,
       filename: tracks[i].filename,
       score,
       shift,
+      shiftPath,
       similarity: jointRaw[i],
     });
   }

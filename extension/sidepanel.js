@@ -123,7 +123,12 @@ function hideFeedback() {
   feedbackMsgEl.textContent = "";
 }
 
-function formatShift(shift) {
+function formatShift(shift, shiftPath) {
+  if (Array.isArray(shiftPath) && shiftPath.length > 1) {
+    const shown = shiftPath.slice(0, 4).map((s) => (s === 0 ? "0" : `${s > 0 ? "+" : ""}${s}`));
+    const suffix = shiftPath.length > 4 ? "…" : "";
+    return `${shown.join("→")}${suffix}`;
+  }
   if (shift === 0) return "±0半音";
   return `${shift > 0 ? "+" : ""}${shift}半音`;
 }
@@ -211,7 +216,15 @@ function renderResults(top5, isFinal) {
 
     const shiftEl = document.createElement("span");
     shiftEl.className = "result-shift";
-    shiftEl.textContent = formatShift(item.shift);
+    const showModPath =
+      Array.isArray(item.shiftPath) && item.shiftPath.length > 1 && (item.confidence || 0) >= 15;
+    shiftEl.textContent = formatShift(item.shift, showModPath ? item.shiftPath : null);
+    if (showModPath) {
+      const fullPath = item.shiftPath
+        .map((s) => (s === 0 ? "±0" : `${s > 0 ? "+" : ""}${s}`))
+        .join(" → ");
+      shiftEl.title = `転調検出: ${fullPath}半音`;
+    }
 
     const confEl = document.createElement("span");
     confEl.className = "result-conf";
