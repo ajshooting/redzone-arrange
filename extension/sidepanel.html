@@ -18,7 +18,7 @@
           <canvas id="meterCanvas" class="meter-canvas" width="320" height="68" aria-hidden="true"></canvas>
           <div class="meter-overlay">
             <span id="stateLabel" class="state-label">待機中</span>
-            <span id="timerLabel" class="timer-label">0.0 / 6.0s</span>
+            <span id="timerLabel" class="timer-label">連続 · 直近10s</span>
           </div>
           <div class="progress-track" aria-hidden="true">
             <div id="progressFill" class="progress-fill"></div>
@@ -44,7 +44,10 @@
           <div class="control-row">
             <span class="control-label">時間</span>
             <div class="segmented" role="radiogroup" aria-label="録音時間">
-              <button type="button" class="seg-btn is-active" data-duration="6" aria-checked="true" role="radio">
+              <button type="button" class="seg-btn is-active" data-duration="0" aria-checked="true" role="radio">
+                連続
+              </button>
+              <button type="button" class="seg-btn" data-duration="6" aria-checked="false" role="radio">
                 6秒
               </button>
               <button type="button" class="seg-btn" data-duration="10" aria-checked="false" role="radio">
@@ -53,16 +56,13 @@
               <button type="button" class="seg-btn" data-duration="15" aria-checked="false" role="radio">
                 15秒
               </button>
-              <button type="button" class="seg-btn" data-duration="0" aria-checked="false" role="radio">
-                連続
-              </button>
             </div>
           </div>
         </div>
 
         <button id="recordBtn" type="button" class="cta-btn" disabled>
           <span class="cta-dot" aria-hidden="true"></span>
-          <span id="recordBtnText">6秒録音して判定</span>
+          <span id="recordBtnText">連続モニターを開始</span>
         </button>
 
         <p id="feedbackMsg" class="feedback-msg" role="alert" hidden></p>

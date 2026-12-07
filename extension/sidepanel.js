@@ -30,7 +30,7 @@ const sourceButtons = Array.from(document.querySelectorAll("[data-source]"));
 const durationButtons = Array.from(document.querySelectorAll("[data-duration]"));
 
 let sourceMode = "tab"; // "tab" | "picker" | "mic"
-let targetDurationSec = 6; // 6 | 10 | 15 | 0 (continuous)
+let targetDurationSec = 0; // 0 (continuous, default) | 6 | 10 | 15
 let dbReady = false;
 let trackCount = 0;
 
@@ -74,7 +74,12 @@ worker.onmessage = (event) => {
       resultPhaseEl.classList.remove("is-final");
       return;
     }
-    const modeLabel = targetDurationSec === 0 ? "連続推定中" : "推定中";
+    const modeLabel =
+      targetDurationSec === 0
+        ? msg.totalDurationSec > 10.2
+          ? "直近10s推定"
+          : "連続推定中"
+        : "推定中";
     resultPhaseEl.textContent = `${modeLabel} (${msg.durationSec.toFixed(1)}s)`;
     resultPhaseEl.classList.remove("is-final");
     renderResults(msg.top5, false);
@@ -92,10 +97,11 @@ worker.onmessage = (event) => {
     }
     hideFeedback();
     const topConf = msg.top5 && msg.top5[0] ? msg.top5[0].confidence : 0;
+    const prefix = targetDurationSec === 0 ? "全体確定" : "確定";
     resultPhaseEl.textContent =
       topConf < 22
-        ? `確定・低確度 (${msg.durationSec.toFixed(1)}s)`
-        : `確定 (${msg.durationSec.toFixed(1)}s)`;
+        ? `${prefix}・低確度 (${msg.durationSec.toFixed(1)}s)`
+        : `${prefix} (${msg.durationSec.toFixed(1)}s)`;
     resultPhaseEl.classList.add("is-final");
     renderResults(msg.top5, true);
     updateTelemetry(msg);
@@ -139,7 +145,7 @@ function formatShift(shift, shiftPath) {
 
 function updateRecordButtonText() {
   if (isRecording) {
-    recordBtnText.textContent = targetDurationSec === 0 ? "連続モニターを停止" : "停止して確定";
+    recordBtnText.textContent = targetDurationSec === 0 ? "停止して全体で確定" : "停止して確定";
     return;
   }
   recordBtnText.textContent =
@@ -148,8 +154,8 @@ function updateRecordButtonText() {
 
 function updateTimerDisplay(elapsedSec) {
   if (targetDurationSec === 0) {
-    timerLabelEl.textContent = `${elapsedSec.toFixed(1)}s (直近10s)`;
-    progressFillEl.style.width = "100%";
+    timerLabelEl.textContent = elapsedSec > 0 ? `${elapsedSec.toFixed(1)}s (直近10s)` : "連続 · 直近10s";
+    progressFillEl.style.width = isRecording ? "100%" : "0%";
   } else {
     const clamped = Math.min(elapsedSec, targetDurationSec);
     timerLabelEl.textContent = `${clamped.toFixed(1)} / ${targetDurationSec.toFixed(1)}s`;
@@ -445,11 +451,13 @@ async function startRecording() {
     workletNode.connect(silentGain);
     silentGain.connect(audioCtx.destination);
 
-    const rollingCapSec = targetDurationSec === 0 ? 10 : Math.max(targetDurationSec + 1, 8);
+    const rollingCapSec = targetDurationSec === 0 ? 120 : Math.max(targetDurationSec + 1, 8);
+    const partialWinSec = targetDurationSec === 0 ? 10 : 0;
     worker.postMessage({
       type: "START",
       sampleRate: audioCtx.sampleRate,
       rollingMaxSec: rollingCapSec,
+      partialWindowSec: partialWinSec,
     });
 
     meterHistory.fill(0);
@@ -512,7 +520,7 @@ function stopRecording(runFinalAnalysis) {
 
   if (runFinalAnalysis) {
     isRecording = false;
-    stateLabelEl.textContent = "最終判定中...";
+    stateLabelEl.textContent = targetDurationSec === 0 ? "全体で最終判定中..." : "最終判定中...";
     stateLabelEl.classList.remove("is-recording");
     recordBtn.disabled = true;
     if (rafId !== null) {
