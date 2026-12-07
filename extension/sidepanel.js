@@ -87,6 +87,15 @@ worker.onmessage = (event) => {
     return;
   }
 
+  if (msg.type === "FINAL_PROGRESS") {
+    stateLabelEl.textContent = msg.stage || "処理中…";
+    resultPhaseEl.textContent = "処理中…";
+    if (typeof msg.pct === "number") {
+      progressFillEl.style.width = `${Math.max(5, Math.min(95, msg.pct))}%`;
+    }
+    return;
+  }
+
   if (msg.type === "FINAL_RESULT") {
     setIdleVisuals();
     if (msg.silent) {
@@ -172,9 +181,11 @@ function setIdleVisuals() {
   isRecording = false;
   setControlsDisabled(false);
   recordBtn.disabled = !dbReady;
-  recordBtn.classList.remove("is-recording");
+  recordBtn.classList.remove("is-recording", "is-processing");
   stateLabelEl.textContent = "待機中";
-  stateLabelEl.classList.remove("is-recording");
+  stateLabelEl.classList.remove("is-recording", "is-processing");
+  resultPhaseEl.classList.remove("is-processing");
+  resultsListEl.classList.remove("is-processing");
   updateRecordButtonText();
   if (rafId !== null) {
     cancelAnimationFrame(rafId);
@@ -520,9 +531,18 @@ function stopRecording(runFinalAnalysis) {
 
   if (runFinalAnalysis) {
     isRecording = false;
-    stateLabelEl.textContent = targetDurationSec === 0 ? "全体で最終判定中..." : "最終判定中...";
+    stateLabelEl.textContent = targetDurationSec === 0 ? "全体で最終処理中…" : "処理中…";
     stateLabelEl.classList.remove("is-recording");
+    stateLabelEl.classList.add("is-processing");
     recordBtn.disabled = true;
+    recordBtn.classList.remove("is-recording");
+    recordBtn.classList.add("is-processing");
+    recordBtnText.textContent = "処理中…";
+    resultPhaseEl.textContent = "処理中…";
+    resultPhaseEl.classList.remove("is-final");
+    resultPhaseEl.classList.add("is-processing");
+    resultsListEl.classList.add("is-processing");
+    progressFillEl.style.width = "10%";
     if (rafId !== null) {
       cancelAnimationFrame(rafId);
       rafId = null;

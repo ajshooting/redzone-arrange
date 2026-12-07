@@ -155,12 +155,23 @@ self.onmessage = async (event) => {
         return;
       }
 
+      if (isFinal) {
+        self.postMessage({
+          type: "FINAL_PROGRESS",
+          stage: "音声特徴を抽出中…",
+          pct: 10,
+        });
+      }
+
       const t0 = performance.now();
       const feat = extractAudioFeaturesJS(rawPcm, inputSr);
       const dspMs = Math.round(performance.now() - t0);
 
       const t1 = performance.now();
-      const ranked = isFinal ? matchFinal(feat, db) : matchPartial(feat, db);
+      const onProgress = isFinal
+        ? (stage, pct) => self.postMessage({ type: "FINAL_PROGRESS", stage, pct })
+        : null;
+      const ranked = isFinal ? matchFinal(feat, db, undefined, onProgress) : matchPartial(feat, db);
       const matchMs = Math.round(performance.now() - t1);
 
       self.postMessage({

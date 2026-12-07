@@ -127,6 +127,34 @@ export function fftRadix2(re, im, inverse = false) {
  * @param {number} targetSr
  * @returns {Float32Array}
  */
+const sincLutCache = new Map();
+
+function getSincLut(ratio) {
+  const key = Math.round(ratio * 10000);
+  let entry = sincLutCache.get(key);
+  if (entry) return entry;
+
+  const cutoff = ratio > 1.0 ? 0.45 / ratio : 0.45;
+  const halfWidth = ratio > 1.0 ? Math.min(24, Math.max(8, Math.ceil(6 * ratio))) : 8;
+  const twoPiCutoff = 2.0 * Math.PI * cutoff;
+  const invHalfWidth = 1.0 / halfWidth;
+  const lutSteps = 2048;
+  const lut = new Float32Array(lutSteps + 2);
+  const scale = lutSteps * invHalfWidth;
+
+  lut[0] = 2.0 * cutoff;
+  for (let i = 1; i <= lutSteps; i++) {
+    const dx = (i / lutSteps) * halfWidth;
+    const sinc = Math.sin(twoPiCutoff * dx) / (Math.PI * dx);
+    const win = 0.54 + 0.46 * Math.cos(Math.PI * dx * invHalfWidth);
+    lut[i] = sinc * win;
+  }
+  lut[lutSteps + 1] = 0.0;
+  entry = { halfWidth, lut, lutSteps, scale };
+  sincLutCache.set(key, entry);
+  return entry;
+}
+
 export function resampleToTarget(input, inputSr, targetSr = TARGET_SR) {
   if (!input || input.length === 0) return new Float32Array(0);
   if (Math.abs(inputSr - targetSr) < 1.0) {
@@ -136,12 +164,7 @@ export function resampleToTarget(input, inputSr, targetSr = TARGET_SR) {
   const ratio = inputSr / targetSr;
   const outLen = Math.max(1, Math.floor(input.length / ratio));
   const out = new Float32Array(outLen);
-
-  // Cutoff normalized to input sample rate (below target Nyquist when downsampling).
-  const cutoff = ratio > 1.0 ? 0.45 / ratio : 0.45;
-  const halfWidth = ratio > 1.0 ? Math.min(24, Math.max(8, Math.ceil(6 * ratio))) : 8;
-  const twoPiCutoff = 2.0 * Math.PI * cutoff;
-  const invHalfWidth = 1.0 / halfWidth;
+  const { halfWidth, lut, lutSteps, scale } = getSincLut(ratio);
   const inLen = input.length;
 
   for (let i = 0; i < outLen; i++) {
@@ -153,17 +176,12 @@ export function resampleToTarget(input, inputSr, targetSr = TARGET_SR) {
     let sum = 0.0;
     let wSum = 0.0;
     for (let j = start; j <= end; j++) {
-      const dx = j - center;
-      let sinc;
-      if (Math.abs(dx) < 1e-7) {
-        sinc = 2.0 * cutoff;
-      } else {
-        sinc = Math.sin(twoPiCutoff * dx) / (Math.PI * dx);
-      }
-      // Hamming window over [-halfWidth, +halfWidth]
-      const u = dx * invHalfWidth;
-      const win = 0.54 + 0.46 * Math.cos(Math.PI * u);
-      const w = sinc * win;
+      const adx = Math.abs(j - center);
+      const pos = adx * scale;
+      if (pos >= lutSteps) continue;
+      const idx = pos | 0;
+      const frac = pos - idx;
+      const w = lut[idx] + (lut[idx + 1] - lut[idx]) * frac;
       sum += input[j] * w;
       wSum += w;
     }

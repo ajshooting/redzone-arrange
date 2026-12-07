@@ -107,6 +107,10 @@ body {
   color: var(--accent);
 }
 
+.state-label.is-processing {
+  color: #f4b740;
+}
+
 .timer-label {
   font-size: var(--text-sm);
   color: var(--text-muted);
@@ -244,6 +248,29 @@ body {
   border-radius: 2px;
 }
 
+.cta-btn.is-processing {
+  background: var(--surface);
+  color: var(--text);
+  opacity: 0.92;
+  box-shadow: inset 0 0 0 1px rgba(244, 183, 64, 0.45);
+}
+
+.cta-btn.is-processing .cta-dot {
+  width: 12px;
+  height: 12px;
+  background: transparent;
+  border: 2px solid rgba(244, 183, 64, 0.25);
+  border-top-color: #f4b740;
+  border-radius: 50%;
+  animation: rz-spin 0.75s linear infinite;
+}
+
+@keyframes rz-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .feedback-msg {
   margin: 0;
   padding: 9px 11px;
@@ -287,6 +314,16 @@ body {
 .result-phase.is-final {
   color: var(--ok);
   font-weight: 600;
+}
+
+.result-phase.is-processing {
+  color: #f4b740;
+  font-weight: 600;
+}
+
+.results-list.is-processing {
+  opacity: 0.6;
+  transition: opacity 160ms var(--ease);
 }
 
 .results-list {
