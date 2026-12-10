@@ -81,7 +81,11 @@ jobs:
           NOTES_FILE="$(mktemp)"
           bash scripts/changelog_notes.sh "${TAG}" > "${NOTES_FILE}"
           if [[ -s "${NOTES_FILE}" ]]; then
-            printf '\n\n---\n更新履歴の全体: %s/%s/blob/main/CHANGELOG.md\n' "${GITHUB_SERVER_URL}" "${GITHUB_REPOSITORY}" >> "${NOTES_FILE}"
+            {
+              printf '\n\n---\n'
+              printf 'Chrome ウェブストア: https://chromewebstore.google.com/detail/red-zone-arrange-identifi/ojbhdpnpckgcabnhfnchjidjgbgobnmm\n'
+              printf '更新履歴の全体: %s/%s/blob/main/CHANGELOG.md\n' "${GITHUB_SERVER_URL}" "${GITHUB_REPOSITORY}"
+            } >> "${NOTES_FILE}"
             NOTES_ARGS=(--notes-file "${NOTES_FILE}")
           else
             echo "::warning::CHANGELOG.md に ${TAG} の節がないため、コミット一覧からリリースノートを作ります。"
