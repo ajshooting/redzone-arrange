@@ -38,7 +38,15 @@ export const DEFAULT_CONFIG = Object.freeze({
   anchorRates: [0.92, 1.0, 1.08],
   rateStep: 0.04,
   stage1RefineTopK: 24,
-  partialRates: [0.94, 1.0, 1.06],
+  // Live matching scores every song at ONE tempo shared by the whole session (tracked across
+  // updates by createLiveTempo) instead of letting each song pick its own best tempo: per-song
+  // tempo freedom mostly let wrong songs match by chance. partialRates is the untracked default.
+  partialRates: [1.0],
+  liveTempoRates: [0.94, 0.97, 1.0, 1.03, 1.06],
+  liveTempoProbeK: 10,
+  liveTempoProbeEverySec: 2.0,
+  liveTempoTauSec: 4.0,
+  liveTempoPrior: 0.015,
   // Live (partial) matching aligns each window against two back-to-back copies of the template
   // so windows straddling the loop seam (template end -> start) still match in one piece.
   partialLoopTemplates: true,
@@ -2482,8 +2490,9 @@ function attachConfidence(ranked) {
 /**
  * Fast semi-realtime Stage 1 modulation-aware matching for incremental updates while recording.
  */
-export function matchPartial(audioFeat, db, cfg = DEFAULT_CONFIG) {
+export function matchPartial(audioFeat, db, cfg = DEFAULT_CONFIG, rate = null) {
   const tracks = db.tracks;
+  const rates = rate === null ? cfg.partialRates : [rate];
   const n = tracks.length;
   const { penJoint, penMc } = computeHubnessPenalties(tracks, cfg);
   const jointRaw = new Float64Array(n);
@@ -2496,7 +2505,7 @@ export function matchPartial(audioFeat, db, cfg = DEFAULT_CONFIG) {
       audioFeat,
       partialTrack(tracks[i], cfg, audioFeat.frames),
       cfg,
-      cfg.partialRates,
+      rates,
       true,
       audioFftCache,
       cfg.partialMaxBlocks ?? 4,
@@ -2572,11 +2581,110 @@ export function combineLiveSubWindows(rankedLists) {
   return attachConfidence(ranked);
 }
 
-/** Single-thread live matching with the sub-window rule (worker pool does the same per shard). */
-export function matchPartialLive(audioFeat, db, cfg = DEFAULT_CONFIG) {
+/**
+ * Session tempo for live matching.
+ *
+ * All songs are scored at one shared rate. Every liveTempoProbeEverySec the best score reached at every
+ * candidate rate (the tracked rate from the full pass, the others from probeTempoShard on the
+ * current top songs) feeds an exponential average with time constant liveTempoTauSec; the rate
+ * with the highest average is used (when it changes, the update is re-scored at the new rate).
+ * 1.0 gets a small head start (liveTempoPrior) so noise alone never moves the tempo off the
+ * original speed.
+ */
+export function createLiveTempo(cfg = DEFAULT_CONFIG) {
+  let rate = 1.0;
+  let ema = new Map();
+  let lastT = null;
+  return {
+    get rate() {
+      return rate;
+    },
+    reset() {
+      rate = 1.0;
+      ema = new Map();
+      lastT = null;
+    },
+    /** Tempo drifts slowly, so the other rates are only probed every liveTempoProbeEverySec. */
+    shouldProbe(tSec) {
+      return lastT === null || tSec - lastT >= (cfg.liveTempoProbeEverySec ?? 0) - 1e-6;
+    },
+    /** tops: Map<rate, best jointRaw among the songs scored at that rate> */
+    update(tSec, tops) {
+      const dt = lastT === null ? null : Math.max(0, tSec - lastT);
+      lastT = tSec;
+      const keep = dt === null ? 0.0 : Math.exp(-dt / Math.max(cfg.liveTempoTauSec, 1e-3));
+      for (const [r, v] of tops) {
+        if (!Number.isFinite(v)) continue;
+        const prev = ema.get(r);
+        ema.set(r, prev === undefined ? v : keep * prev + (1.0 - keep) * v);
+      }
+      let best = 1.0;
+      let bestV = (ema.has(1.0) ? ema.get(1.0) : -Infinity) + (cfg.liveTempoPrior ?? 0);
+      for (const [r, v] of ema) {
+        if (v > bestV) {
+          best = r;
+          bestV = v;
+        }
+      }
+      rate = best;
+      return rate;
+    },
+  };
+}
+
+/** Best jointRaw per rate over the given songs (global indices) of a shard. */
+export function probeTempoShard(audioFeat, shardTracks, penJoint, cfg, globalIdxs, rates) {
+  const want = new Set(globalIdxs);
+  const audioFftCache = new Map();
+  const tops = rates.map(() => -Infinity);
+  for (const tr of shardTracks) {
+    if (!want.has(tr.globalIdx)) continue;
+    const t = partialTrack(tr, cfg, audioFeat.frames);
+    for (let ri = 0; ri < rates.length; ri++) {
+      const res = jointCorrDetails(audioFeat, t, cfg, [rates[ri]], true, audioFftCache, cfg.partialMaxBlocks ?? 4, false);
+      const v = res.jointScore - penJoint[tr.globalIdx];
+      if (v > tops[ri]) tops[ri] = v;
+    }
+  }
+  return rates.map((r, i) => ({ rate: r, top: tops[i] }));
+}
+
+/** The probe input for one live update: top-K songs of the newest (sub-)window ranking. */
+export function liveTempoProbePlan(ranked, tracksMeta, rate, cfg = DEFAULT_CONFIG) {
+  const idxOf = new Map(tracksMeta.map((t, i) => [t.filename, i]));
+  const idxs = ranked.slice(0, cfg.liveTempoProbeK).map((r) => idxOf.get(r.filename));
+  let top = -Infinity;
+  for (const r of ranked) if (r.similarity > top) top = r.similarity;
+  return { idxs, rates: cfg.liveTempoRates.filter((r) => r !== rate), currentTop: top };
+}
+
+/**
+ * Single-thread live matching: sub-window rule + session tempo (worker.js does the same with
+ * the shard pool). Pass the same `tempo` (createLiveTempo) for every update of a session.
+ */
+export function liveTempoEnabled(cfg = DEFAULT_CONFIG) {
+  return Array.isArray(cfg.liveTempoRates) && cfg.liveTempoRates.length > 1;
+}
+
+export function matchPartialLive(audioFeat, db, cfg = DEFAULT_CONFIG, tempo = null, tSec = 0) {
+  if (!liveTempoEnabled(cfg)) tempo = null; // fall back to cfg.partialRates for every song
   const ranges = liveSubWindowRanges(audioFeat.frames, cfg);
-  if (!ranges) return matchPartial(audioFeat, db, cfg);
-  return combineLiveSubWindows(ranges.map(([s, e]) => matchPartial(sliceAudioFeat(audioFeat, s, e), db, cfg)));
+  const newestFeat = ranges ? sliceAudioFeat(audioFeat, ranges[0][0], ranges[0][1]) : audioFeat;
+  const scoreAt = (rate) => {
+    const lists = [matchPartial(newestFeat, db, cfg, rate)];
+    if (ranges) for (const [s, e] of ranges.slice(1)) lists.push(matchPartial(sliceAudioFeat(audioFeat, s, e), db, cfg, rate));
+    return { newest: lists[0], ranked: ranges ? combineLiveSubWindows(lists) : lists[0] };
+  };
+  const rate = tempo ? tempo.rate : null;
+  let res = scoreAt(rate);
+  if (tempo && tempo.shouldProbe(tSec)) {
+    const plan = liveTempoProbePlan(res.newest, db.tracks, rate, cfg);
+    const { penJoint } = computeHubnessPenalties(db.tracks, cfg);
+    const tops = new Map([[rate, plan.currentTop]]);
+    for (const p of probeTempoShard(newestFeat, db.tracks, penJoint, cfg, plan.idxs, plan.rates)) tops.set(p.rate, p.top);
+    if (tempo.update(tSec, tops) !== rate) res = scoreAt(tempo.rate);
+  }
+  return res.ranked;
 }
 
 // Evidence weight of one update. Successive windows overlap heavily, so an update carries
@@ -2943,7 +3051,8 @@ export function matchFinal(audioFeat, db, cfg = DEFAULT_CONFIG, onProgress = nul
  * Evaluate a subset (`shardTracks`) for `matchPartial`.
  * Each track in `shardTracks` must have `.globalIdx`.
  */
-export function evalPartialShard(audioFeat, shardTracks, penJoint, penMc, cfg = DEFAULT_CONFIG) {
+export function evalPartialShard(audioFeat, shardTracks, penJoint, penMc, cfg = DEFAULT_CONFIG, rate = null) {
+  const rates = rate === null ? cfg.partialRates : [rate];
   const audioFftCache = new Map();
   const items = new Array(shardTracks.length);
   for (let k = 0; k < shardTracks.length; k++) {
@@ -2953,7 +3062,7 @@ export function evalPartialShard(audioFeat, shardTracks, penJoint, penMc, cfg = 
       audioFeat,
       partialTrack(tr, cfg, audioFeat.frames),
       cfg,
-      cfg.partialRates,
+      rates,
       true,
       audioFftCache,
       cfg.partialMaxBlocks ?? 4,

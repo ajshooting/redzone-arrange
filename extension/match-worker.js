@@ -16,6 +16,7 @@ import {
   evalStage2DtwShard,
   evalWindowShard,
   parseFingerprints,
+  probeTempoShard,
 } from "./matcher.js";
 
 let shardDb = null;
@@ -46,8 +47,16 @@ self.onmessage = (event) => {
 
     if (msg.type === "PARTIAL_SHARD") {
       if (!shardDb) throw new Error("Shard worker not initialized");
-      const items = evalPartialShard(msg.feat, shardDb.tracks, penJoint, penMc, DEFAULT_CONFIG);
+      const rate = typeof msg.rate === "number" ? msg.rate : null;
+      const items = evalPartialShard(msg.feat, shardDb.tracks, penJoint, penMc, DEFAULT_CONFIG, rate);
       self.postMessage({ reqId, ok: true, items });
+      return;
+    }
+
+    if (msg.type === "TEMPO_PROBE_SHARD") {
+      if (!shardDb) throw new Error("Shard worker not initialized");
+      const tops = probeTempoShard(msg.feat, shardDb.tracks, penJoint, DEFAULT_CONFIG, msg.idxs, msg.rates);
+      self.postMessage({ reqId, ok: true, tops });
       return;
     }
 

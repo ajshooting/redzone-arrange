@@ -16,7 +16,10 @@
  * --set overrides any DEFAULT_CONFIG key of extension/matcher.js, so each improvement can be
  * switched off. The state before the 2026-12 live-accuracy work is:
  *   --set partialLoopTemplates=false --set partialMaxBlocks=4 --set liveSmoothing=false \
- *   --set liveSubWindowSec=Infinity
+ *   --set liveSubWindowSec=Infinity --set "partialRates=[0.94,1.0,1.06]" --set "liveTempoRates=[1.0]"
+ * and v1.1.0 (before the session tempo) is:
+ *   --set "partialRates=[0.94,1.0,1.06]" --set "liveTempoRates=[1.0]"
+ *   node experiments/eval_live.mjs --tempo 1.06       # every clip played 6 % faster
  *
  * Needs node and ffmpeg (mp3s are decoded through a pipe; nothing is written to disk).
  * One full run takes a few minutes; separate configs can run in parallel shells.
@@ -26,12 +29,12 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { StreamingAudioExtractor, TARGET_SR } from "../extension/dsp.js";
-import { DEFAULT_CONFIG, createLiveSmoother, matchPartialLive, parseFingerprints } from "../extension/matcher.js";
+import { DEFAULT_CONFIG, createLiveSmoother, createLiveTempo, matchPartialLive, parseFingerprints } from "../extension/matcher.js";
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 
 // ---- CLI ----
-const opts = { window: 10, step: 1, mod: false, medley: false, limit: Infinity, verbose: false, labels: false, set: {} };
+const opts = { window: 10, step: 1, mod: false, medley: false, limit: Infinity, verbose: false, labels: false, tempo: 1, set: {} };
 for (let i = 2; i < process.argv.length; i++) {
   const a = process.argv[i];
   const next = () => process.argv[++i];
@@ -42,6 +45,7 @@ for (let i = 2; i < process.argv.length; i++) {
   else if (a === "--limit") opts.limit = Number(next());
   else if (a === "--verbose") opts.verbose = true;
   else if (a === "--labels") opts.labels = true;
+  else if (a === "--tempo") opts.tempo = Number(next());
   else if (a === "--set") {
     const [k, v] = next().split("=");
     opts.set[k] = v === "Infinity" ? Infinity : JSON.parse(v);
@@ -76,7 +80,9 @@ function inferLabel(fileName) {
 
 function decode(file) {
   return new Promise((resolve, reject) => {
-    const p = spawn("ffmpeg", ["-v", "error", "-i", file, "-ac", "1", "-ar", String(TARGET_SR), "-f", "f32le", "-"]);
+    // --tempo: change the speed without changing the pitch (ffmpeg atempo)
+    const filter = opts.tempo !== 1 ? ["-af", `atempo=${opts.tempo}`] : [];
+    const p = spawn("ffmpeg", ["-v", "error", "-i", file, ...filter, "-ac", "1", "-ar", String(TARGET_SR), "-f", "f32le", "-"]);
     const chunks = [];
     p.stdout.on("data", (c) => chunks.push(c));
     p.on("error", reject);
@@ -171,6 +177,7 @@ const latencies = [];
 for (const [ci, clip] of clips.entries()) {
   const ext = new StreamingAudioExtractor(TARGET_SR, 120);
   const smoother = createLiveSmoother(cfg);
+  const tempo = createLiveTempo(cfg);
   const shiftAt = opts.mod ? modSchedule(1000 + ci, clip.pcm.length / TARGET_SR) : null;
   const dur = clip.pcm.length / TARGET_SR;
   let pushed = 0, prevTop = null, switchedAt = null, hits = 0, cn = 0;
@@ -182,7 +189,7 @@ for (const [ci, clip] of clips.entries()) {
     let feat = ext.extractFeatures(opts.window);
     if (shiftAt) feat = applyMod(feat, shiftAt, t);
     const t0 = performance.now();
-    const ranked = smoother.update(matchPartialLive(feat, db, cfg), t);
+    const ranked = smoother.update(matchPartialLive(feat, db, cfg, tempo, t), t);
     ms += performance.now() - t0;
 
     const label = clip.boundary !== undefined && t > clip.boundary ? clip.labelB : clip.label;
@@ -205,7 +212,7 @@ const setDesc = Object.keys(opts.set).length
   ? ` set ${Object.entries(opts.set).map(([k, v]) => `${k}=${v}`).join(" ")}`
   : "";
 console.log(
-  `window=${opts.window || "全体"}s step=${opts.step}s${opts.mod ? " mod" : ""}${opts.medley ? " medley" : ""}${setDesc}\n` +
+  `window=${opts.window || "全体"}s step=${opts.step}s${opts.mod ? " mod" : ""}${opts.medley ? " medley" : ""}${opts.tempo !== 1 ? ` tempo=${opts.tempo}` : ""}${setDesc}\n` +
     `  clips=${clips.length} updates=${n}  top1 ${pct(top1 / n)}  top3 ${pct(top3 / n)}  MRR ${(rr / n).toFixed(3)}` +
     `  flip ${pct(flips / Math.max(flipDen, 1))}  ${(ms / n).toFixed(0)} ms/update (1 thread)` +
     (latencies.length ? `  switch ${(latencies.reduce((a, b) => a + b, 0) / latencies.length).toFixed(1)} s` : "")

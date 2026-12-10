@@ -23,6 +23,7 @@ import {
   compressShiftPath,
   computeHubnessPenalties,
   createLiveSmoother,
+  createLiveTempo,
   evalPartialShard,
   liveSubWindowRanges,
   evalStage1aShard,
@@ -31,6 +32,7 @@ import {
   evalWindowShard,
   matchFinal,
   matchPartial,
+  matchPartialLive,
   mergeFinalShards,
   mergePartialShards,
   mergeStage1AndSelectShortlist,
@@ -193,6 +195,40 @@ log(`PASS: matchPartial & matchFinal recovered ${target.name} (+${shift} semiton
   sm.reset();
   assert(sm.update(mk("D"), 0.5)[0].filename === "D", "smoother reset");
   log(`PASS: live smoother ignores a single near-tie flicker and follows a real switch within ${switchedAfter + 1} updates`);
+}
+
+// 4e. Session tempo: a window played 6 % faster moves the tracked tempo off 1.0 and keeps the song on top
+{
+  const speed = 1.06;
+  const len = 200; // ~9.3 s of audio
+  const fast = (src) => {
+    const out = new Float32Array(12 * len);
+    for (let p = 0; p < 12; p++) {
+      for (let t = 0; t < len; t++) {
+        const pos = Math.min(target.frames - 1, 20 + t * speed);
+        const i0 = Math.floor(pos);
+        const i1 = Math.min(target.frames - 1, i0 + 1);
+        const fr = pos - i0;
+        out[p * len + t] = src[p * target.frames + i0] * (1 - fr) + src[p * target.frames + i1] * fr;
+      }
+    }
+    return out;
+  };
+  const fastFeat = {
+    allCorr: normalizeFramewise(fast(target.weighted), len),
+    melodyCorr: normalizeFramewise(fast(target.melody), len),
+    melodyContrast: normalizeFramewise(fast(target.contrast), len),
+    dtwChroma: normalizeFramewise(fast(target.weighted), len),
+    frames: len,
+    durationSec: len / 21.533203125,
+  };
+  const tempo = createLiveTempo(DEFAULT_CONFIG);
+  let ranked = null;
+  for (let k = 1; k <= 8; k++) ranked = matchPartialLive(fastFeat, db, DEFAULT_CONFIG, tempo, 2 * k);
+  assert(tempo.rate < 1.0, `tempo should follow the faster audio (template rate < 1), got ${tempo.rate}`);
+  assert(ranked[0].name === target.name, `tempo-tracked top-1 ${ranked[0].name}`);
+  clearSessionCaches(db);
+  log(`PASS: session tempo follows 6% faster audio (template rate ${tempo.rate}, top-1 ${ranked[0].name})`);
 }
 
 // 4d. Live sub-window layout: short windows and the unlooped whole-session window stay whole

@@ -19,6 +19,9 @@ import {
   combineLiveSubWindows,
   computeHubnessPenalties,
   createLiveSmoother,
+  createLiveTempo,
+  liveTempoEnabled,
+  liveTempoProbePlan,
   liveSubWindowRanges,
   matchFinal,
   matchPartialLive,
@@ -45,8 +48,10 @@ let isBusy = false;
 let finalRequested = false;
 let pendingPartialPromise = null;
 let sessionGen = 0;
-// Live rankings are smoothed across updates within a session (reset on START).
+// Live rankings are smoothed across updates within a session, and all songs are scored at one
+// session tempo tracked across updates (both reset on START).
 const liveSmoother = createLiveSmoother(DEFAULT_CONFIG);
+const liveTempo = createLiveTempo(DEFAULT_CONFIG);
 
 function terminatePool() {
   if (!pool) return;
@@ -165,30 +170,64 @@ async function clearAllSessionCaches() {
   }
 }
 
-async function runMatchPartial(feat) {
+async function runMatchPartial(feat, tSec) {
   if (!pool) {
-    return matchPartialLive(feat, singleDb, DEFAULT_CONFIG);
+    return matchPartialLive(feat, singleDb, DEFAULT_CONFIG, liveTempo, tSec);
   }
+  const tracking = liveTempoEnabled(DEFAULT_CONFIG);
   // Long live windows are judged as ~10 s sub-windows (see liveSubWindowRanges in matcher.js).
   const ranges = liveSubWindowRanges(feat.frames, DEFAULT_CONFIG);
-  if (ranges) {
-    const lists = [];
-    for (const [s, e] of ranges) lists.push(await runMatchPartialWindow(sliceLiveWindow(feat, s, e)));
-    return combineLiveSubWindows(lists);
+  const newestFeat = ranges ? sliceLiveWindow(feat, ranges[0][0], ranges[0][1]) : feat;
+  const scoreAt = async (rate) => {
+    const lists = [await runMatchPartialWindow(newestFeat, rate)];
+    if (ranges) {
+      for (const [s, e] of ranges.slice(1)) lists.push(await runMatchPartialWindow(sliceLiveWindow(feat, s, e), rate));
+    }
+    return { newest: lists[0], ranked: ranges ? combineLiveSubWindows(lists) : lists[0] };
+  };
+  const rate = tracking ? liveTempo.rate : null;
+  let res = await scoreAt(rate);
+  if (tracking && liveTempo.shouldProbe(tSec)) {
+    // A tempo switch re-scores this update right away at the new rate.
+    if ((await updateLiveTempo(newestFeat, res.newest, tSec)) !== rate) res = await scoreAt(liveTempo.rate);
   }
-  return runMatchPartialWindow(feat);
+  return res.ranked;
 }
 
-async function runMatchPartialWindow(feat) {
-  const lightFeat = {
+function lightLiveFeat(feat) {
+  return {
     allCorr: feat.allCorr,
     melodyCorr: feat.melodyCorr,
     melodyContrast: feat.melodyContrast,
     frames: feat.frames,
     durationSec: feat.durationSec,
   };
+}
+
+// Try the other tempo candidates on the newest window's top songs (in their shard workers)
+// and let the session tempo follow. Returns the (possibly new) session rate.
+async function updateLiveTempo(feat, newestRanked, tSec) {
+  const plan = liveTempoProbePlan(newestRanked, tracksMeta, liveTempo.rate, DEFAULT_CONFIG);
+  const tops = new Map([[liveTempo.rate, plan.currentTop]]);
+  const lightFeat = lightLiveFeat(feat);
   const replies = await Promise.all(
-    pool.map((entry) => sendWorkerReq(entry, { type: "PARTIAL_SHARD", feat: lightFeat }))
+    pool
+      .map((entry) => ({ entry, idxs: plan.idxs.filter((i) => entry.shardSet.has(i)) }))
+      .filter((x) => x.idxs.length > 0)
+      .map((x) =>
+        sendWorkerReq(x.entry, { type: "TEMPO_PROBE_SHARD", feat: lightFeat, idxs: x.idxs, rates: plan.rates })
+      )
+  );
+  for (const r of replies) {
+    for (const p of r.tops) tops.set(p.rate, Math.max(tops.has(p.rate) ? tops.get(p.rate) : -Infinity, p.top));
+  }
+  return liveTempo.update(tSec, tops);
+}
+
+async function runMatchPartialWindow(feat, rate) {
+  const lightFeat = lightLiveFeat(feat);
+  const replies = await Promise.all(
+    pool.map((entry) => sendWorkerReq(entry, { type: "PARTIAL_SHARD", feat: lightFeat, rate }))
   );
   return mergePartialShards(
     tracksMeta,
@@ -320,6 +359,7 @@ self.onmessage = async (event) => {
     partialWindowSec = msg.partialWindowSec > 0 ? msg.partialWindowSec : 0;
     extractor = new StreamingAudioExtractor(inputSr, rollingMaxSec);
     liveSmoother.reset();
+    liveTempo.reset();
     isBusy = false;
     return;
   }
@@ -383,7 +423,7 @@ self.onmessage = async (event) => {
         const dspMs = Math.round(performance.now() - t0);
 
         const t1 = performance.now();
-        const ranked = await runMatchPartial(feat);
+        const ranked = await runMatchPartial(feat, totalDurationSec);
         const matchMs = Math.round(performance.now() - t1);
 
         if (myGen === sessionGen && !finalRequested) {
