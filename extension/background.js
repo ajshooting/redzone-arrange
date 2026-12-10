@@ -12,6 +12,8 @@
  *   click handler so `activeTab` IS granted to the clicked tab.
  */
 
+import { controlPageVideo, installPlaybackEndWatcher, removePlaybackEndWatcher } from "./page-actions.js";
+
 function disableNativePanelClick() {
   if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
     chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false }).catch(() => {});
@@ -87,6 +89,50 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           "このタブで拡張機能がまだ有効化されていません。このタブを表示した状態でツールバーの RED ZONE アイコンを一度クリックするか、入力を「タブ選択」に切り替えてください。";
       }
       sendResponse({ ok: false, error: friendly });
+    }
+  })();
+
+  return true;
+});
+
+/**
+ * Run one of the page-actions.js functions in a tab on behalf of the side panel.
+ *
+ * Injection happens here, in the same context that already obtains the tab-capture stream
+ * through the toolbar-click activeTab grant, rather than from the side panel page.
+ * Message: { type: "RUN_IN_PAGE", op: "media" | "watchEnd" | "unwatchEnd", args, tabId? }
+ * (no tabId = active tab of the current window). Replies { ok, result } or { ok: false, error }.
+ */
+const PAGE_ACTIONS = {
+  media: controlPageVideo,
+  watchEnd: installPlaybackEndWatcher,
+  unwatchEnd: removePlaybackEndWatcher,
+};
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (!message || message.type !== "RUN_IN_PAGE" || !PAGE_ACTIONS[message.op]) {
+    return false;
+  }
+
+  (async () => {
+    try {
+      if (!chrome.scripting) {
+        throw new Error("scripting 権限が未反映です。chrome://extensions でこの拡張機能を再読み込みしてください");
+      }
+      let tabId = message.tabId;
+      if (typeof tabId !== "number") {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (!tab || typeof tab.id !== "number") throw new Error("アクティブなタブが見つかりません");
+        tabId = tab.id;
+      }
+      const [res] = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: PAGE_ACTIONS[message.op],
+        args: Array.isArray(message.args) ? message.args : [],
+      });
+      sendResponse({ ok: true, result: res ? res.result : null });
+    } catch (err) {
+      sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) });
     }
   })();
 

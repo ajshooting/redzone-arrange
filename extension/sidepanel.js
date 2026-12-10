@@ -467,70 +467,27 @@ chrome.runtime.onMessage.addListener((msg) => {
 });
 
 // --- Auto-stop when the captured tab's video finishes ---
-// Runs inside the page (isolated world, which persists between injections). Media events
-// don't bubble, so one capturing listener on document sees every <video> on the page.
-function installPlaybackEndWatcher(token) {
-  if (globalThis.__rzEndWatcher) globalThis.__rzEndWatcher.dispose();
-  const isMainVideo = (v) => {
-    if (!(v instanceof HTMLVideoElement)) return false;
-    const r = v.getBoundingClientRect();
-    return r.width * r.height >= 200 * 112; // ignore hover previews & thumbnails
-  };
-  // YouTube ads play in the same element; their end must not stop the session.
-  const isAdPlaying = () => !!document.querySelector(".ad-showing, .ad-interrupting");
-  const fire = () => {
-    if (isAdPlaying()) return;
-    watcher.dispose();
-    chrome.runtime.sendMessage({ type: "RZ_MEDIA_ENDED", token }).catch(() => {});
-  };
-  const onEnded = (e) => {
-    if (isMainVideo(e.target)) fire();
-  };
-  // Some players pause on the last frame instead of reaching `ended`.
-  const onPause = (e) => {
-    const v = e.target;
-    if (isMainVideo(v) && Number.isFinite(v.duration) && v.duration - v.currentTime < 0.3) fire();
-  };
-  const watcher = {
-    dispose() {
-      document.removeEventListener("ended", onEnded, true);
-      document.removeEventListener("pause", onPause, true);
-      if (globalThis.__rzEndWatcher === watcher) globalThis.__rzEndWatcher = null;
-    },
-  };
-  document.addEventListener("ended", onEnded, true);
-  document.addEventListener("pause", onPause, true);
-  globalThis.__rzEndWatcher = watcher;
-  return true;
-}
-
-function removePlaybackEndWatcher() {
-  if (globalThis.__rzEndWatcher) globalThis.__rzEndWatcher.dispose();
+// background.js injects page-actions.js#installPlaybackEndWatcher into the captured tab,
+// which reports back with RZ_MEDIA_ENDED + this session's token.
+function runInPage(op, args, tabId) {
+  return chrome.runtime.sendMessage({ type: "RUN_IN_PAGE", op, args, tabId });
 }
 
 async function startPlaybackEndWatch(tabId) {
   const token = ++endWatchToken;
   try {
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      func: installPlaybackEndWatcher,
-      args: [token],
-    });
+    const res = await runInPage("watchEnd", [token], tabId);
     // The session may have ended while injecting: don't leave the listener behind.
-    if (token !== endWatchToken) {
-      await chrome.scripting.executeScript({ target: { tabId }, func: removePlaybackEndWatcher });
-    }
+    if (res && res.ok && token !== endWatchToken) await runInPage("unwatchEnd", [], tabId);
   } catch {
-    // Not scriptable (no grant): monitoring still works, it just won't auto-stop.
+    // Not scriptable: monitoring still works, it just won't auto-stop.
   }
 }
 
 function stopPlaybackEndWatch() {
   endWatchToken++; // invalidates any late signal from the old watcher
   if (captureTabId === null) return;
-  chrome.scripting
-    .executeScript({ target: { tabId: captureTabId }, func: removePlaybackEndWatcher })
-    .catch(() => {});
+  runInPage("unwatchEnd", [], captureTabId).catch(() => {});
 }
 
 // --- Audio acquisition & lifecycle ---
@@ -770,42 +727,9 @@ function stopRecording(runFinalAnalysis) {
 // --- Forward playback shortcuts to the page ---
 // Chrome moves keyboard focus into the side panel when it opens and on every click inside it,
 // and offers no API to hand focus back to the page. So the usual YouTube keys are mirrored
-// onto the page's main <video> (also works on Niconico and other HTML5 players). Access comes
-// from the activeTab grant of the toolbar-icon click, the same grant tab capture relies on.
-
-// Runs inside the page (serialized by chrome.scripting), so it must stay self-contained.
-function controlPageVideo(cmd, arg) {
-  let video = null;
-  let bestScore = -1;
-  for (const v of document.querySelectorAll("video")) {
-    const r = v.getBoundingClientRect();
-    const area = Math.max(0, r.width) * Math.max(0, r.height);
-    // Prefer the large, loaded, playing player over hover previews and thumbnails.
-    const score = area * (v.readyState > 0 ? 1 : 0.01) * (v.paused ? 1 : 2);
-    if (score > bestScore) {
-      bestScore = score;
-      video = v;
-    }
-  }
-  if (!video) return false;
-  const dur = video.duration;
-  const seekTo = (t) => {
-    video.currentTime = Math.min(Number.isFinite(dur) ? dur : Infinity, Math.max(0, t));
-  };
-  if (cmd === "toggle") {
-    if (video.paused || video.ended) video.play().catch(() => {});
-    else video.pause();
-  } else if (cmd === "seekBy") {
-    seekTo(video.currentTime + arg);
-  } else if (cmd === "seekFrac") {
-    if (Number.isFinite(dur)) seekTo(dur * arg);
-  } else if (cmd === "mute") {
-    video.muted = !video.muted;
-  } else if (cmd === "frame") {
-    if (video.paused) seekTo(video.currentTime + arg / 30);
-  }
-  return true;
-}
+// onto the page's main <video> (also works on Niconico and other HTML5 players) by
+// page-actions.js#controlPageVideo, injected by background.js with the toolbar-click
+// activeTab grant (the same grant tab capture relies on).
 
 // YouTube key map; toggles ignore key-repeat so holding a key can't flap play/pause.
 function pageKeyAction(key) {
@@ -842,19 +766,20 @@ const FORWARD_HINT =
   "キー操作を動画に送れませんでした。動画のタブでツールバーの RED ZONE アイコンを一度クリックしてから、もう一度押してください。";
 
 async function forwardToPage(cmd, arg) {
+  let res;
   try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tab || typeof tab.id !== "number") return;
-    await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      func: controlPageVideo,
-      args: [cmd, arg],
-    });
-    if (!feedbackMsgEl.hidden && feedbackMsgEl.textContent === FORWARD_HINT) hideFeedback();
-  } catch {
-    // No activeTab grant for this tab (panel opened without the icon, chrome:// page, ...)
-    showFeedback(FORWARD_HINT);
+    res = await runInPage("media", [cmd, arg]);
+  } catch (err) {
+    res = { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
+  if (res && res.ok) {
+    if (!feedbackMsgEl.hidden && feedbackMsgEl.textContent.startsWith(FORWARD_HINT)) hideFeedback();
+    return;
+  }
+  // No activeTab grant for this tab (panel opened without the icon, chrome:// page, ...).
+  // Show the browser's reason too, so a remaining failure can be told apart.
+  const detail = res && res.error ? `（詳細: ${res.error}）` : "";
+  showFeedback(FORWARD_HINT + detail);
 }
 
 document.addEventListener("keydown", (e) => {
