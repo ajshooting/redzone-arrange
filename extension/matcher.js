@@ -222,10 +222,9 @@ export function clearSessionCaches(db) {
 }
 
 /**
- * Parse RZFP v1 binary fingerprint ArrayBuffer into in-memory Float32 tracks.
- * @param {ArrayBuffer} buffer
+ * Parse only the RZFP v1 header metadata (track names, lengths, arpOverlap) without decoding payload Float32s.
  */
-export function parseFingerprints(buffer) {
+export function parseFingerprintsHeader(buffer) {
   const bytes = new Uint8Array(buffer);
   const view = new DataView(buffer);
   if (
@@ -244,10 +243,25 @@ export function parseFingerprints(buffer) {
   }
   const headerJson = decodeUtf8(bytes.subarray(12, 12 + headerLen));
   const header = JSON.parse(headerJson);
-  const payloadStart = 12 + headerLen;
+  return { header, payloadStart: 12 + headerLen };
+}
+
+/**
+ * Parse RZFP v1 binary fingerprint ArrayBuffer into in-memory Float32 tracks.
+ * When `shardIndices` (array of global track indices) is supplied, decodes ONLY those tracks
+ * (cutting per-worker memory proportionally to shard size) and attaches `globalIdx` to each track.
+ *
+ * @param {ArrayBuffer} buffer
+ * @param {number[]|null} [shardIndices]
+ */
+export function parseFingerprints(buffer, shardIndices = null) {
+  const bytes = new Uint8Array(buffer);
+  const { header, payloadStart } = parseFingerprintsHeader(buffer);
   const inv255 = 1.0 / 255.0;
 
-  const tracks = header.tracks.map((meta) => {
+  const indices = shardIndices || Array.from({ length: header.tracks.length }, (_, i) => i);
+  const tracks = indices.map((globalIdx) => {
+    const meta = header.tracks[globalIdx];
     const frames = meta.frames;
     const cueSize = 12 * frames;
     const base = payloadStart + meta.offset;
@@ -263,6 +277,7 @@ export function parseFingerprints(buffer) {
     }
 
     return {
+      globalIdx,
       name: meta.name,
       filename: meta.filename,
       frames,
@@ -1817,12 +1832,7 @@ export function computeHubnessPenalties(tracks, cfg) {
   return { penJoint, penMc };
 }
 
-/**
- * Fast inverted-loop Stage 1b window voting + peak-window excess pooling.
- * Reuses each track's Stage 1 tempo rate (and 1.00 anchor if different) and session-cached
- * track 2D-FFTs across all windows without computing unused eAll arrays.
- */
-function windowVoteAndPeak(audioFeat, tracks, cfg, penJoint, penMc, stage1Details) {
+function buildAudioWindows(audioFeat, cfg) {
   const winFrames = Math.max(16, Math.round(cfg.windowSec * POOLED_FPS));
   const hopFrames = Math.max(8, Math.round(cfg.windowHopSec * POOLED_FPS));
   const totalFrames = audioFeat.frames;
@@ -1850,44 +1860,10 @@ function windowVoteAndPeak(audioFeat, tracks, cfg, penJoint, penMc, stage1Detail
       windows.push(sliceAudioFeat(audioFeat, st, st + winFrames));
     }
   }
+  return windows;
+}
 
-  const nWin = windows.length;
-  const nTracks = tracks.length;
-  const winCaches = Array.from({ length: nWin }, () => new Map());
-  const simMatrix = new Float64Array(nWin * nTracks);
-  simMatrix.fill(-1e9);
-
-  for (let i = 0; i < nTracks; i++) {
-    const tr = tracks[i];
-    const baseRate = stage1Details && stage1Details[i] ? stage1Details[i].bestRate : 1.0;
-    const rateList = Math.abs(baseRate - 1.0) > 0.01 ? [baseRate, 1.0] : [1.0];
-
-    for (let ri = 0; ri < rateList.length; ri++) {
-      const st = getStretchedTrack(tr, rateList[ri]);
-      const tm = st.frames;
-
-      for (let w = 0; w < nWin; w++) {
-        const wf = windows[w];
-        const ta = wf.frames;
-        const nBlocks = chooseBlockCount(Math.min(ta, tm), cfg, 3);
-
-        const { eJoint, eMc, nValid } = blockCorrJointAndMc(
-          wf,
-          st,
-          nBlocks,
-          cfg,
-          winCaches[w],
-          false
-        );
-        const vj = viterbiAllLags(eJoint, nBlocks, cfg.shifts, nValid, cfg.modulationPenalty, false, 0.0, false);
-        const vmc = viterbiAllLags(eMc, nBlocks, cfg.shifts, nValid, cfg.modulationPenalty, false, 0.0, false);
-        const sim = 0.65 * (vj.score - penJoint[i]) + 0.35 * (vmc.score - penMc[i]);
-        const cell = w * nTracks + i;
-        if (sim > simMatrix[cell]) simMatrix[cell] = sim;
-      }
-    }
-  }
-
+function aggregateWindowSimMatrix(simMatrix, nWin, nTracks, cfg) {
   const votes = new Float64Array(nTracks);
   const fallbackVotes = new Float64Array(nTracks);
   const peakExcess = new Float64Array(nTracks);
@@ -1925,6 +1901,53 @@ function windowVoteAndPeak(audioFeat, tracks, cfg, penJoint, penMc, stage1Detail
     for (let i = 0; i < nTracks; i++) votes[i] = fallbackVotes[i] * invW;
   }
   return { votes, peakExcess };
+}
+
+/**
+ * Fast inverted-loop Stage 1b window voting + peak-window excess pooling.
+ * Reuses each track's Stage 1 tempo rate (and 1.00 anchor if different) and session-cached
+ * track 2D-FFTs across all windows without computing unused eAll arrays.
+ */
+function windowVoteAndPeak(audioFeat, tracks, cfg, penJoint, penMc, stage1Details) {
+  const windows = buildAudioWindows(audioFeat, cfg);
+  const nWin = windows.length;
+  const nTracks = tracks.length;
+  const winCaches = Array.from({ length: nWin }, () => new Map());
+  const simMatrix = new Float64Array(nWin * nTracks);
+  simMatrix.fill(-1e9);
+
+  for (let i = 0; i < nTracks; i++) {
+    const tr = tracks[i];
+    const baseRate = stage1Details && stage1Details[i] ? stage1Details[i].bestRate : 1.0;
+    const rateList = Math.abs(baseRate - 1.0) > 0.01 ? [baseRate, 1.0] : [1.0];
+
+    for (let ri = 0; ri < rateList.length; ri++) {
+      const st = getStretchedTrack(tr, rateList[ri]);
+      const tm = st.frames;
+
+      for (let w = 0; w < nWin; w++) {
+        const wf = windows[w];
+        const ta = wf.frames;
+        const nBlocks = chooseBlockCount(Math.min(ta, tm), cfg, 3);
+
+        const { eJoint, eMc, nValid } = blockCorrJointAndMc(
+          wf,
+          st,
+          nBlocks,
+          cfg,
+          winCaches[w],
+          false
+        );
+        const vj = viterbiAllLags(eJoint, nBlocks, cfg.shifts, nValid, cfg.modulationPenalty, false, 0.0, false);
+        const vmc = viterbiAllLags(eMc, nBlocks, cfg.shifts, nValid, cfg.modulationPenalty, false, 0.0, false);
+        const sim = 0.65 * (vj.score - penJoint[i]) + 0.35 * (vmc.score - penMc[i]);
+        const cell = w * nTracks + i;
+        if (sim > simMatrix[cell]) simMatrix[cell] = sim;
+      }
+    }
+  }
+
+  return aggregateWindowSimMatrix(simMatrix, nWin, nTracks, cfg);
 }
 
 /**
@@ -2720,6 +2743,539 @@ export function matchFinal(audioFeat, db, cfg = DEFAULT_CONFIG, onProgress = nul
     ranked.push({
       name: tracks[i].name,
       filename: tracks[i].filename,
+      score,
+      shift,
+      shiftPath,
+      similarity: jointRaw[i],
+    });
+  }
+
+  ranked.sort((a, b) => a.score - b.score);
+  return attachConfidence(ranked);
+}
+
+// ============================================================================
+// Shard-parallel evaluation & exact coordinator merge APIs (for Worker pool)
+// Guaranteed bit-equivalent to single-thread matchPartial() and matchFinal().
+// ============================================================================
+
+/**
+ * Evaluate a subset (`shardTracks`) for `matchPartial`.
+ * Each track in `shardTracks` must have `.globalIdx`.
+ */
+export function evalPartialShard(audioFeat, shardTracks, penJoint, penMc, cfg = DEFAULT_CONFIG) {
+  const audioFftCache = new Map();
+  const items = new Array(shardTracks.length);
+  for (let k = 0; k < shardTracks.length; k++) {
+    const tr = shardTracks[k];
+    const gIdx = tr.globalIdx;
+    const res = jointCorrDetails(
+      audioFeat,
+      tr,
+      cfg,
+      cfg.partialRates,
+      true,
+      audioFftCache,
+      4,
+      false
+    );
+    items[k] = {
+      globalIdx: gIdx,
+      jointRaw: res.jointScore - penJoint[gIdx],
+      mcRaw: res.melConScore - penMc[gIdx],
+      jointShift: res.jointShift,
+      melConShift: res.melConShift,
+      confirmedShiftPath: res.confirmedShiftPath,
+    };
+  }
+  return items;
+}
+
+/**
+ * Merge all worker shard results from `evalPartialShard` into ranked Top-N list.
+ */
+export function mergePartialShards(tracksMeta, shardItemLists, cfg = DEFAULT_CONFIG) {
+  const n = tracksMeta.length;
+  const jointRaw = new Float64Array(n);
+  const mcRaw = new Float64Array(n);
+  const byIdx = new Array(n);
+
+  for (let s = 0; s < shardItemLists.length; s++) {
+    const list = shardItemLists[s];
+    for (let k = 0; k < list.length; k++) {
+      const it = list[k];
+      byIdx[it.globalIdx] = it;
+      jointRaw[it.globalIdx] = it.jointRaw;
+      mcRaw[it.globalIdx] = it.mcRaw;
+    }
+  }
+
+  const zJoint = robustZScoreArray(jointRaw, true);
+  const zMc = robustZScoreArray(mcRaw, true);
+
+  const ranked = [];
+  for (let i = 0; i < n; i++) {
+    const it = byIdx[i];
+    const score = 0.62 * zJoint[i] + 0.38 * zMc[i];
+    const shift = zMc[i] < zJoint[i] ? it.melConShift : it.jointShift;
+    ranked.push({
+      name: tracksMeta[i].name,
+      filename: tracksMeta[i].filename,
+      score,
+      shift,
+      shiftPath: it.confirmedShiftPath,
+      similarity: jointRaw[i],
+    });
+  }
+  ranked.sort((a, b) => a.score - b.score);
+  return attachConfidence(ranked);
+}
+
+/**
+ * Stage 1 Pass 1a on a worker shard (3 anchor rates, or all rates if coarse-to-fine disabled).
+ * Keeps mutable per-track `states` & `audioFftCache` inside the worker for Pass 1b.
+ */
+export function evalStage1aShard(audioFeat, shardTracks, penJoint, penMc, cfg = DEFAULT_CONFIG) {
+  const audioFftCache = new Map();
+  const useCoarseToFine =
+    cfg.anchorRates && cfg.anchorRates.length >= 3 && cfg.rates.length > cfg.anchorRates.length;
+  const rates = useCoarseToFine ? cfg.anchorRates : cfg.rates;
+  const statesByIdx = new Map();
+  const coarseItems = new Array(shardTracks.length);
+
+  for (let k = 0; k < shardTracks.length; k++) {
+    const tr = shardTracks[k];
+    const gIdx = tr.globalIdx;
+    const st = createAlignmentState();
+    for (let ri = 0; ri < rates.length; ri++) {
+      evalRateIntoBest(audioFeat, tr, rates[ri], cfg, true, audioFftCache, null, st, true);
+    }
+    statesByIdx.set(gIdx, st);
+    coarseItems[k] = {
+      globalIdx: gIdx,
+      coarseScore: 0.65 * (st.bestJoint - penJoint[gIdx]) + 0.35 * (st.bestMc - penMc[gIdx]),
+    };
+  }
+  return { useCoarseToFine, statesByIdx, audioFftCache, coarseItems };
+}
+
+/**
+ * Coordinator: select top-K global track indices for Stage 1 Pass 1b neighbor-rate refinement.
+ */
+export function selectStage1RefineTargets(coarseItemLists, nTracks, cfg = DEFAULT_CONFIG) {
+  const useCoarseToFine =
+    cfg.anchorRates && cfg.anchorRates.length >= 3 && cfg.rates.length > cfg.anchorRates.length;
+  if (!useCoarseToFine) return [];
+
+  const all = new Array(nTracks);
+  for (let s = 0; s < coarseItemLists.length; s++) {
+    const list = coarseItemLists[s];
+    for (let k = 0; k < list.length; k++) {
+      const it = list[k];
+      all[it.globalIdx] = [it.globalIdx, it.coarseScore];
+    }
+  }
+  // Stable deterministic order identical to single-thread `coarseScore.sort((a, b) => b[1] - a[1])`
+  all.sort((a, b) => b[1] - a[1] || a[0] - b[0]);
+  const refineK = Math.min(nTracks, cfg.stage1RefineTopK || 24);
+  return all.slice(0, refineK).map((x) => x[0]);
+}
+
+/**
+ * Stage 1 Pass 1b on a worker shard: refine selected targets at neighbor rates and finalize all shard tracks.
+ */
+export function evalStage1bRefineShard(
+  audioFeat,
+  shardTracks,
+  stage1aCtx,
+  targetGlobalIdxs,
+  penJoint,
+  penMc,
+  cfg = DEFAULT_CONFIG
+) {
+  const { useCoarseToFine, statesByIdx, audioFftCache } = stage1aCtx;
+
+  if (useCoarseToFine && targetGlobalIdxs && targetGlobalIdxs.length > 0) {
+    const targetSet = new Set(targetGlobalIdxs);
+    const anchorSet = new Set(cfg.anchorRates.map((r) => Math.round(r * 1000)));
+    const step = cfg.rateStep || 0.04;
+    const minR = cfg.rates[0];
+    const maxR = cfg.rates[cfg.rates.length - 1];
+
+    for (let k = 0; k < shardTracks.length; k++) {
+      const tr = shardTracks[k];
+      const gIdx = tr.globalIdx;
+      if (!targetSet.has(gIdx)) continue;
+      const st = statesByIdx.get(gIdx);
+      const center = st.bestRate;
+      for (const cand of [center - step, center + step]) {
+        const rounded = Math.round(cand * 100) / 100;
+        const key = Math.round(rounded * 1000);
+        if (rounded >= minR - 1e-4 && rounded <= maxR + 1e-4 && !anchorSet.has(key)) {
+          evalRateIntoBest(audioFeat, tr, rounded, cfg, true, audioFftCache, null, st, true);
+        }
+      }
+    }
+  }
+
+  const detailsByIdx = new Map();
+  const items = new Array(shardTracks.length);
+  for (let k = 0; k < shardTracks.length; k++) {
+    const tr = shardTracks[k];
+    const gIdx = tr.globalIdx;
+    const res = finalizeAlignmentState(audioFeat, statesByIdx.get(gIdx), cfg, true);
+    detailsByIdx.set(gIdx, res);
+    items[k] = {
+      globalIdx: gIdx,
+      jointRaw: res.jointScore - penJoint[gIdx],
+      mcRaw: res.melConScore - penMc[gIdx],
+      details: res,
+    };
+  }
+  return { detailsByIdx, items };
+}
+
+export function shouldUseMultiWindow(audioFeat, cfg = DEFAULT_CONFIG) {
+  return (
+    audioFeat.frames >= Math.floor(Math.max(16, Math.round(cfg.windowSec * POOLED_FPS)) * 1.25) &&
+    (cfg.fuseWWindow > 0 || cfg.fuseWPeakWindow > 0)
+  );
+}
+
+/**
+ * Stage 1b window-similarity calculation on a worker shard (independent per track).
+ */
+export function evalWindowShard(audioFeat, shardTracks, detailsByIdx, penJoint, penMc, cfg = DEFAULT_CONFIG) {
+  const windows = buildAudioWindows(audioFeat, cfg);
+  const nWin = windows.length;
+  const winCaches = Array.from({ length: nWin }, () => new Map());
+  const rows = new Array(shardTracks.length);
+
+  for (let k = 0; k < shardTracks.length; k++) {
+    const tr = shardTracks[k];
+    const gIdx = tr.globalIdx;
+    const det = detailsByIdx.get(gIdx);
+    const baseRate = det ? det.bestRate : 1.0;
+    const rateList = Math.abs(baseRate - 1.0) > 0.01 ? [baseRate, 1.0] : [1.0];
+    const sims = new Float64Array(nWin);
+    sims.fill(-1e9);
+
+    for (let ri = 0; ri < rateList.length; ri++) {
+      const st = getStretchedTrack(tr, rateList[ri]);
+      const tm = st.frames;
+      for (let w = 0; w < nWin; w++) {
+        const wf = windows[w];
+        const ta = wf.frames;
+        const nBlocks = chooseBlockCount(Math.min(ta, tm), cfg, 3);
+        const { eJoint, eMc, nValid } = blockCorrJointAndMc(wf, st, nBlocks, cfg, winCaches[w], false);
+        const vj = viterbiAllLags(eJoint, nBlocks, cfg.shifts, nValid, cfg.modulationPenalty, false, 0.0, false);
+        const vmc = viterbiAllLags(eMc, nBlocks, cfg.shifts, nValid, cfg.modulationPenalty, false, 0.0, false);
+        const sim = 0.65 * (vj.score - penJoint[gIdx]) + 0.35 * (vmc.score - penMc[gIdx]);
+        if (sim > sims[w]) sims[w] = sim;
+      }
+    }
+    rows[k] = { globalIdx: gIdx, sims };
+  }
+  return { nWin, rows };
+}
+
+/**
+ * Coordinator: merge Stage 1 + Stage 1b window shards and select Stage 2 top-K shortlist.
+ */
+export function mergeStage1AndSelectShortlist(
+  tracksMeta,
+  stage1ItemLists,
+  windowShardResults,
+  useMultiWin,
+  cfg = DEFAULT_CONFIG
+) {
+  const n = tracksMeta.length;
+  const jointRaw = new Float64Array(n);
+  const mcRaw = new Float64Array(n);
+  const details = new Array(n);
+
+  for (let s = 0; s < stage1ItemLists.length; s++) {
+    const list = stage1ItemLists[s];
+    for (let k = 0; k < list.length; k++) {
+      const it = list[k];
+      jointRaw[it.globalIdx] = it.jointRaw;
+      mcRaw[it.globalIdx] = it.mcRaw;
+      details[it.globalIdx] = it.details;
+    }
+  }
+
+  let zWin;
+  let zPeak;
+  if (useMultiWin && windowShardResults && windowShardResults.length > 0) {
+    const nWin = windowShardResults[0].nWin;
+    const simMatrix = new Float64Array(nWin * n);
+    simMatrix.fill(-1e9);
+    for (let s = 0; s < windowShardResults.length; s++) {
+      const rows = windowShardResults[s].rows;
+      for (let k = 0; k < rows.length; k++) {
+        const { globalIdx, sims } = rows[k];
+        for (let w = 0; w < nWin; w++) {
+          simMatrix[w * n + globalIdx] = sims[w];
+        }
+      }
+    }
+    const { votes, peakExcess } = aggregateWindowSimMatrix(simMatrix, nWin, n, cfg);
+    zWin = robustZScoreArray(votes, true);
+    zPeak = robustZScoreArray(peakExcess, true);
+  } else {
+    zWin = new Float64Array(n);
+    zPeak = new Float64Array(n);
+  }
+
+  const zJoint = robustZScoreArray(jointRaw, true);
+  const zMc = robustZScoreArray(mcRaw, true);
+
+  const wWinEff = useMultiWin ? cfg.fuseWWindow : 0.0;
+  const wPeakEff = useMultiWin ? cfg.fuseWPeakWindow : 0.0;
+  const s1Denom = Math.max(cfg.fuseWJoint + cfg.fuseWMelCon + wWinEff + wPeakEff, 1e-8);
+
+  const preOrder = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const s1 =
+      (cfg.fuseWJoint * zJoint[i] +
+        cfg.fuseWMelCon * zMc[i] +
+        wWinEff * zWin[i] +
+        wPeakEff * zPeak[i]) /
+      s1Denom;
+    preOrder[i] = [i, s1];
+  }
+  preOrder.sort((a, b) => a[1] - b[1] || a[0] - b[0]);
+  const shortlist = preOrder.slice(0, Math.min(cfg.stage2TopK, n)).map((x) => x[0]);
+
+  return { jointRaw, details, zJoint, zMc, zWin, zPeak, shortlist };
+}
+
+/**
+ * Stage 2 sparse multi-shift + de-modulated DTW on a worker shard for assigned shortlist tracks.
+ */
+export function evalStage2DtwShard(
+  audioFeat,
+  shardTracks,
+  detailsByIdx,
+  shortlistGlobalIdxs,
+  cfg = DEFAULT_CONFIG
+) {
+  if (!shortlistGlobalIdxs || shortlistGlobalIdxs.length === 0) return [];
+  const targetSet = new Set(shortlistGlobalIdxs);
+  const allowedSet = new Set(cfg.shifts);
+  const ta = audioFeat.frames;
+
+  let audioDtwFM = null;
+  let audioDtwSparse = null;
+  let audioConFM = null;
+  let audioConSparse = null;
+  const out = [];
+
+  for (let k = 0; k < shardTracks.length; k++) {
+    const tr = shardTracks[k];
+    const gIdx = tr.globalIdx;
+    if (!targetSet.has(gIdx)) continue;
+
+    const tm = tr.frames;
+    const audioShorter = ta <= tm;
+    const res = detailsByIdx.get(gIdx);
+    const localShifts = collectStage2Shifts(res, cfg.stage2ShiftRadius, allowedSet);
+
+    let bestDtw = Infinity;
+    let bestConDtw = Infinity;
+    let bestSh = res.jointShift;
+
+    if (cfg.fuseWDtw > 0) {
+      if (audioShorter) {
+        if (!audioDtwSparse) audioDtwSparse = toSparseFrames(audioFeat.dtwChroma, ta);
+        const mFM = getTrackDtwWeightedFM(tr);
+        for (const sh of localShifts) {
+          const r = ((sh % 12) + 12) % 12;
+          const sc = subseqDtwPrepared(audioDtwSparse, mFM, tm, (12 - r) % 12);
+          if (sc < bestDtw) {
+            bestDtw = sc;
+            bestSh = sh;
+          }
+        }
+      } else {
+        if (!audioDtwFM) audioDtwFM = toFrameMajor(audioFeat.dtwChroma, ta);
+        const mSparse = getTrackDtwWeightedSparse(tr);
+        for (const sh of localShifts) {
+          const r = ((sh % 12) + 12) % 12;
+          const sc = subseqDtwPrepared(mSparse, audioDtwFM, ta, r);
+          if (sc < bestDtw) {
+            bestDtw = sc;
+            bestSh = sh;
+          }
+        }
+      }
+    }
+
+    if (cfg.fuseWDtwContrast > 0) {
+      if (audioShorter) {
+        if (!audioConSparse) audioConSparse = toSparseFrames(audioFeat.melodyContrast, ta);
+        const mFM = getTrackDtwContrastFM(tr);
+        for (const sh of localShifts) {
+          const r = ((sh % 12) + 12) % 12;
+          const scC = subseqDtwPrepared(audioConSparse, mFM, tm, (12 - r) % 12);
+          if (scC < bestConDtw) {
+            bestConDtw = scC;
+            if (cfg.fuseWDtw <= 0) bestSh = sh;
+          }
+        }
+      } else {
+        if (!audioConFM) audioConFM = toFrameMajor(audioFeat.melodyContrast, ta);
+        const mSparse = getTrackDtwContrastSparse(tr);
+        for (const sh of localShifts) {
+          const r = ((sh % 12) + 12) % 12;
+          const scC = subseqDtwPrepared(mSparse, audioConFM, ta, r);
+          if (scC < bestConDtw) {
+            bestConDtw = scC;
+            if (cfg.fuseWDtw <= 0) bestSh = sh;
+          }
+        }
+      }
+    }
+
+    const path = res.modulationShifts;
+    const compressed = compressShiftPath(path);
+    if (cfg.enableModulation && compressed.length > 1) {
+      const dtwModReg = 0.015 * (compressed.length - 1);
+      if (res.midiShorter) {
+        if (cfg.fuseWDtw > 0) {
+          const mDtwMod = applyPiecewiseShift(tr.weighted, tm, path, false);
+          if (!audioDtwFM) audioDtwFM = toFrameMajor(audioFeat.dtwChroma, ta);
+          const scM =
+            (audioShorter
+              ? subseqDtwPrepared(
+                  audioDtwSparse || (audioDtwSparse = toSparseFrames(audioFeat.dtwChroma, ta)),
+                  toFrameMajor(mDtwMod, tm),
+                  tm,
+                  0
+                )
+              : subseqDtwPrepared(toSparseFrames(mDtwMod, tm), audioDtwFM, ta, 0)) + dtwModReg;
+          if (scM < bestDtw) {
+            bestDtw = scM;
+            bestSh = res.jointShift;
+          }
+        }
+        if (cfg.fuseWDtwContrast > 0) {
+          const mConMod = applyPiecewiseShift(tr.contrast, tm, path, false);
+          if (!audioConFM) audioConFM = toFrameMajor(audioFeat.melodyContrast, ta);
+          const scCm =
+            (audioShorter
+              ? subseqDtwPrepared(
+                  audioConSparse || (audioConSparse = toSparseFrames(audioFeat.melodyContrast, ta)),
+                  toFrameMajor(mConMod, tm),
+                  tm,
+                  0
+                )
+              : subseqDtwPrepared(toSparseFrames(mConMod, tm), audioConFM, ta, 0)) + dtwModReg;
+          if (scCm < bestConDtw) bestConDtw = scCm;
+        }
+      } else {
+        if (cfg.fuseWDtw > 0) {
+          const aDtwDemod = applyPiecewiseShift(audioFeat.dtwChroma, ta, path, true);
+          const scM =
+            (audioShorter
+              ? subseqDtwPrepared(toSparseFrames(aDtwDemod, ta), getTrackDtwWeightedFM(tr), tm, 0)
+              : subseqDtwPrepared(getTrackDtwWeightedSparse(tr), toFrameMajor(aDtwDemod, ta), ta, 0)) +
+            dtwModReg;
+          if (scM < bestDtw) {
+            bestDtw = scM;
+            bestSh = res.jointShift;
+          }
+        }
+        if (cfg.fuseWDtwContrast > 0) {
+          const aConDemod = applyPiecewiseShift(audioFeat.melodyContrast, ta, path, true);
+          const scCm =
+            (audioShorter
+              ? subseqDtwPrepared(toSparseFrames(aConDemod, ta), getTrackDtwContrastFM(tr), tm, 0)
+              : subseqDtwPrepared(getTrackDtwContrastSparse(tr), toFrameMajor(aConDemod, ta), ta, 0)) +
+            dtwModReg;
+          if (scCm < bestConDtw) bestConDtw = scCm;
+        }
+      }
+    }
+
+    out.push({ globalIdx: gIdx, bestDtw, bestConDtw, bestSh });
+  }
+  return out;
+}
+
+/**
+ * Coordinator: merge Stage 2 DTW shard results with Stage 1 merged state into final ranked Top-N list.
+ */
+export function mergeFinalShards(
+  tracksMeta,
+  stage1Merged,
+  dtwItemLists,
+  useMultiWin,
+  cfg = DEFAULT_CONFIG
+) {
+  const n = tracksMeta.length;
+  const { jointRaw, details, zJoint, zMc, zWin, zPeak, shortlist } = stage1Merged;
+
+  const dtwMap = new Map();
+  const dtwConMap = new Map();
+  const dtwShiftMap = new Map();
+
+  if (shortlist.length > 0 && (cfg.fuseWDtw > 0 || cfg.fuseWDtwContrast > 0)) {
+    const rawByIdx = new Map();
+    for (let s = 0; s < dtwItemLists.length; s++) {
+      const list = dtwItemLists[s];
+      for (let k = 0; k < list.length; k++) {
+        rawByIdx.set(list[k].globalIdx, list[k]);
+      }
+    }
+    const dtwVals = new Array(shortlist.length);
+    const dtwConVals = new Array(shortlist.length);
+    for (let k = 0; k < shortlist.length; k++) {
+      const idx = shortlist[k];
+      const it = rawByIdx.get(idx);
+      dtwVals[k] = it ? it.bestDtw : Infinity;
+      dtwConVals[k] = it ? it.bestConDtw : Infinity;
+      dtwShiftMap.set(idx, it ? it.bestSh : details[idx].jointShift);
+    }
+    const zDtwArr = robustZScoreArray(dtwVals, false);
+    const zDtwConArr = robustZScoreArray(dtwConVals, false);
+    for (let k = 0; k < shortlist.length; k++) {
+      dtwMap.set(shortlist[k], zDtwArr[k]);
+      dtwConMap.set(shortlist[k], zDtwConArr[k]);
+    }
+  }
+
+  const wWinEff = useMultiWin ? cfg.fuseWWindow : 0.0;
+  const wPeakEff = useMultiWin ? cfg.fuseWPeakWindow : 0.0;
+  const wTotal =
+    cfg.fuseWJoint + cfg.fuseWMelCon + wWinEff + wPeakEff + cfg.fuseWDtw + cfg.fuseWDtwContrast;
+  const invTotal = 1.0 / Math.max(wTotal, 1e-8);
+
+  const ranked = [];
+  for (let i = 0; i < n; i++) {
+    const base =
+      cfg.fuseWJoint * zJoint[i] +
+      cfg.fuseWMelCon * zMc[i] +
+      wWinEff * zWin[i] +
+      wPeakEff * zPeak[i];
+    const dtwTerm = dtwMap.has(i)
+      ? cfg.fuseWDtw * dtwMap.get(i)
+      : cfg.fuseWDtw * cfg.outsideStage2Penalty;
+    const dtwConTerm = dtwConMap.has(i)
+      ? cfg.fuseWDtwContrast * dtwConMap.get(i)
+      : cfg.fuseWDtwContrast * cfg.outsideStage2Penalty;
+
+    const score = (base + dtwTerm + dtwConTerm) * invTotal;
+    const shift = dtwShiftMap.has(i)
+      ? dtwShiftMap.get(i)
+      : zMc[i] < zJoint[i]
+      ? details[i].melConShift
+      : details[i].jointShift;
+    const shiftPath = details[i].confirmedShiftPath;
+
+    ranked.push({
+      name: tracksMeta[i].name,
+      filename: tracksMeta[i].filename,
       score,
       shift,
       shiftPath,

@@ -1,0 +1,122 @@
+/**
+ * Lightweight child Web Worker for shard-parallel RED ZONE track matching.
+ *
+ * Each worker decodes and caches ONLY its assigned round-robin subset of tracks
+ * (e.g., 13 of 52 tracks when running 4 workers), keeping total RAM nearly identical
+ * to single-worker execution while parallelizing Stage 1a, Stage 1b, Window Vote,
+ * and Stage 2 DTW across CPU cores with zero build step and zero SharedArrayBuffer.
+ */
+
+import {
+  DEFAULT_CONFIG,
+  clearSessionCaches,
+  evalPartialShard,
+  evalStage1aShard,
+  evalStage1bRefineShard,
+  evalStage2DtwShard,
+  evalWindowShard,
+  parseFingerprints,
+} from "./matcher.js";
+
+let shardDb = null;
+let penJoint = null;
+let penMc = null;
+
+// Transient per-ANALYZE_FINAL state (released on CLEAR_SESSION)
+let activeFeat = null;
+let stage1aCtx = null;
+let detailsByIdx = null;
+
+self.onmessage = (event) => {
+  const msg = event.data;
+  if (!msg || !msg.type) return;
+  const { reqId } = msg;
+
+  try {
+    if (msg.type === "INIT_SHARD") {
+      shardDb = parseFingerprints(msg.buffer, msg.shardIndices);
+      penJoint = msg.penJoint;
+      penMc = msg.penMc;
+      activeFeat = null;
+      stage1aCtx = null;
+      detailsByIdx = null;
+      self.postMessage({ reqId, ok: true, count: shardDb.tracks.length });
+      return;
+    }
+
+    if (msg.type === "PARTIAL_SHARD") {
+      if (!shardDb) throw new Error("Shard worker not initialized");
+      const items = evalPartialShard(msg.feat, shardDb.tracks, penJoint, penMc, DEFAULT_CONFIG);
+      self.postMessage({ reqId, ok: true, items });
+      return;
+    }
+
+    if (msg.type === "FINAL_STAGE1A") {
+      if (!shardDb) throw new Error("Shard worker not initialized");
+      activeFeat = msg.feat;
+      detailsByIdx = null;
+      stage1aCtx = evalStage1aShard(activeFeat, shardDb.tracks, penJoint, penMc, DEFAULT_CONFIG);
+      self.postMessage({ reqId, ok: true, coarseItems: stage1aCtx.coarseItems });
+      return;
+    }
+
+    if (msg.type === "FINAL_STAGE1B") {
+      if (!shardDb || !stage1aCtx || !activeFeat) throw new Error("Stage 1a state missing");
+      const res = evalStage1bRefineShard(
+        activeFeat,
+        shardDb.tracks,
+        stage1aCtx,
+        msg.targetGlobalIdxs,
+        penJoint,
+        penMc,
+        DEFAULT_CONFIG
+      );
+      detailsByIdx = res.detailsByIdx;
+      stage1aCtx = null; // Release per-query audio FFT cache & mutable states immediately
+      self.postMessage({ reqId, ok: true, items: res.items });
+      return;
+    }
+
+    if (msg.type === "FINAL_WINDOWS") {
+      if (!shardDb || !detailsByIdx || !activeFeat) throw new Error("Stage 1b state missing");
+      const winRes = evalWindowShard(
+        activeFeat,
+        shardDb.tracks,
+        detailsByIdx,
+        penJoint,
+        penMc,
+        DEFAULT_CONFIG
+      );
+      self.postMessage({ reqId, ok: true, winRes });
+      return;
+    }
+
+    if (msg.type === "FINAL_STAGE2_DTW") {
+      if (!shardDb || !detailsByIdx || !activeFeat) throw new Error("Stage 1b state missing");
+      const items = evalStage2DtwShard(
+        activeFeat,
+        shardDb.tracks,
+        detailsByIdx,
+        msg.shortlistGlobalIdxs,
+        DEFAULT_CONFIG
+      );
+      self.postMessage({ reqId, ok: true, items });
+      return;
+    }
+
+    if (msg.type === "CLEAR_SESSION") {
+      activeFeat = null;
+      stage1aCtx = null;
+      detailsByIdx = null;
+      if (shardDb) clearSessionCaches(shardDb);
+      self.postMessage({ reqId, ok: true });
+      return;
+    }
+  } catch (err) {
+    self.postMessage({
+      reqId,
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+};

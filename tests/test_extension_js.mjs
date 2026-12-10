@@ -22,9 +22,20 @@ import {
   clearSessionCaches,
   compressShiftPath,
   computeHubnessPenalties,
+  evalPartialShard,
+  evalStage1aShard,
+  evalStage1bRefineShard,
+  evalStage2DtwShard,
+  evalWindowShard,
   matchFinal,
   matchPartial,
+  mergeFinalShards,
+  mergePartialShards,
+  mergeStage1AndSelectShortlist,
   parseFingerprints,
+  parseFingerprintsHeader,
+  selectStage1RefineTargets,
+  shouldUseMultiWindow,
   subseqDtwScore,
 } from "../extension/matcher.js";
 
@@ -287,4 +298,85 @@ log("PASS: StreamingAudioExtractor exact batch parity, non-destructive partial s
     `30s Overlap-Save recovery failed: ${JSON.stringify(longFinal[0])}`
   );
   log(`PASS: 30s Overlap-Save 2D-FFT recovery (${longFinal[0].name}, path=${JSON.stringify(longFinal[0].shiftPath)}, conf=${longFinal[0].confidence}%)`);
+
+  // 9. 4-shard round-robin parallel API bit-exact parity with single-thread matchPartial & matchFinal
+  const { header: shardHeader } = parseFingerprintsHeader(fpBuf);
+  const metaList = shardHeader.tracks.map((m) => ({
+    name: m.name,
+    filename: m.filename,
+    frames: m.frames,
+    arpOverlap: m.arpOverlap || 0,
+  }));
+  const W = 4;
+  const shardDbs = Array.from({ length: W }, (_, w) => {
+    const idxs = [];
+    for (let i = 0; i < metaList.length; i++) if (i % W === w) idxs.push(i);
+    return parseFingerprints(fpBuf, idxs);
+  });
+
+  const singlePartial = matchPartial(longFeat, db);
+  const shardPartial = mergePartialShards(
+    metaList,
+    shardDbs.map((sdb) => evalPartialShard(longFeat, sdb.tracks, penJoint, penMc, DEFAULT_CONFIG)),
+    DEFAULT_CONFIG
+  );
+  for (let i = 0; i < singlePartial.length; i++) {
+    assert(
+      singlePartial[i].name === shardPartial[i].name &&
+        singlePartial[i].shift === shardPartial[i].shift &&
+        Math.abs(singlePartial[i].score - shardPartial[i].score) < 1e-12,
+      `4-shard partial mismatch at rank ${i}`
+    );
+  }
+
+  const s1a = shardDbs.map((sdb) => evalStage1aShard(longFeat, sdb.tracks, penJoint, penMc, DEFAULT_CONFIG));
+  const refineTargets = selectStage1RefineTargets(
+    s1a.map((x) => x.coarseItems),
+    metaList.length,
+    DEFAULT_CONFIG
+  );
+  const s1b = shardDbs.map((sdb, w) =>
+    evalStage1bRefineShard(
+      longFeat,
+      sdb.tracks,
+      s1a[w],
+      refineTargets.filter((idx) => idx % W === w),
+      penJoint,
+      penMc,
+      DEFAULT_CONFIG
+    )
+  );
+  const useWin = shouldUseMultiWindow(longFeat, DEFAULT_CONFIG);
+  const winRes = useWin
+    ? shardDbs.map((sdb, w) => evalWindowShard(longFeat, sdb.tracks, s1b[w].detailsByIdx, penJoint, penMc, DEFAULT_CONFIG))
+    : null;
+  const mergedS1 = mergeStage1AndSelectShortlist(
+    metaList,
+    s1b.map((x) => x.items),
+    winRes,
+    useWin,
+    DEFAULT_CONFIG
+  );
+  const dtwRes = shardDbs.map((sdb, w) =>
+    evalStage2DtwShard(
+      longFeat,
+      sdb.tracks,
+      s1b[w].detailsByIdx,
+      mergedS1.shortlist.filter((idx) => idx % W === w),
+      DEFAULT_CONFIG
+    )
+  );
+  const shardFinal = mergeFinalShards(metaList, mergedS1, dtwRes, useWin, DEFAULT_CONFIG);
+  for (let i = 0; i < longFinal.length; i++) {
+    assert(
+      longFinal[i].name === shardFinal[i].name &&
+        longFinal[i].shift === shardFinal[i].shift &&
+        longFinal[i].confidence === shardFinal[i].confidence &&
+        JSON.stringify(longFinal[i].shiftPath) === JSON.stringify(shardFinal[i].shiftPath) &&
+        Math.abs(longFinal[i].score - shardFinal[i].score) < 1e-12,
+      `4-shard final mismatch at rank ${i}`
+    );
+  }
+  for (const sdb of shardDbs) clearSessionCaches(sdb);
+  log("PASS: 4-shard parallel API bit-exact parity (all 52 ranks, shifts, paths & scores identical)");
 }
