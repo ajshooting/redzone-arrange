@@ -50,6 +50,44 @@ let rafId = null;
 const METER_BARS = 44;
 const meterHistory = new Float32Array(METER_BARS);
 let latestRms = 0;
+let meterCssW = meterCanvas.clientWidth || 320;
+let meterCssH = meterCanvas.clientHeight || 76;
+let meterDirty = true;
+let lastTimerText = "";
+let lastProgressWidth = "";
+
+function setProgressWidth(nextWidth) {
+  if (nextWidth !== lastProgressWidth) {
+    progressFillEl.style.width = nextWidth;
+    lastProgressWidth = nextWidth;
+  }
+}
+
+function syncMeterCanvasSize() {
+  const dpr = window.devicePixelRatio || 1;
+  const targetW = Math.round(meterCssW * dpr);
+  const targetH = Math.round(meterCssH * dpr);
+  if (meterCanvas.width !== targetW || meterCanvas.height !== targetH) {
+    meterCanvas.width = targetW;
+    meterCanvas.height = targetH;
+  }
+}
+
+if (typeof ResizeObserver !== "undefined") {
+  const meterResizeObserver = new ResizeObserver((entries) => {
+    for (const entry of entries) {
+      const rect = entry.contentRect;
+      if (rect.width > 0 && rect.height > 0) {
+        meterCssW = rect.width;
+        meterCssH = rect.height;
+        syncMeterCanvasSize();
+        meterDirty = true;
+        if (!isRecording) drawMeter(false);
+      }
+    }
+  });
+  meterResizeObserver.observe(meterCanvas);
+}
 
 // --- Web Worker setup ---
 const worker = new Worker(chrome.runtime.getURL("worker.js"), { type: "module" });
@@ -91,7 +129,7 @@ worker.onmessage = (event) => {
     stateLabelEl.textContent = msg.stage || "処理中…";
     resultPhaseEl.textContent = "処理中…";
     if (typeof msg.pct === "number") {
-      progressFillEl.style.width = `${Math.max(5, Math.min(95, msg.pct))}%`;
+      setProgressWidth(`${Math.max(5, Math.min(95, msg.pct))}%`);
     }
     return;
   }
@@ -162,14 +200,21 @@ function updateRecordButtonText() {
 }
 
 function updateTimerDisplay(elapsedSec) {
+  let nextText;
+  let nextWidth;
   if (targetDurationSec === 0) {
-    timerLabelEl.textContent = elapsedSec > 0 ? `${elapsedSec.toFixed(1)}s (直近10s)` : "連続 · 直近10s";
-    progressFillEl.style.width = isRecording ? "100%" : "0%";
+    nextText = elapsedSec > 0 ? `${elapsedSec.toFixed(1)}s (直近10s)` : "連続 · 直近10s";
+    nextWidth = isRecording ? "100%" : "0%";
   } else {
     const clamped = Math.min(elapsedSec, targetDurationSec);
-    timerLabelEl.textContent = `${clamped.toFixed(1)} / ${targetDurationSec.toFixed(1)}s`;
-    progressFillEl.style.width = `${Math.min(100, (clamped / targetDurationSec) * 100)}%`;
+    nextText = `${clamped.toFixed(1)} / ${targetDurationSec.toFixed(1)}s`;
+    nextWidth = `${Math.min(100, (clamped / targetDurationSec) * 100).toFixed(2)}%`;
   }
+  if (nextText !== lastTimerText) {
+    timerLabelEl.textContent = nextText;
+    lastTimerText = nextText;
+  }
+  setProgressWidth(nextWidth);
 }
 
 function setControlsDisabled(disabled) {
@@ -280,19 +325,16 @@ function renderResults(top5, isFinal) {
   });
 
   if (isFinal) {
-    progressFillEl.style.width = "100%";
+    setProgressWidth("100%");
   }
 }
 
 // --- Live studio audio meter canvas ---
 function drawMeter(active) {
   const dpr = window.devicePixelRatio || 1;
-  const cssW = meterCanvas.clientWidth || 320;
-  const cssH = meterCanvas.clientHeight || 76;
-  if (meterCanvas.width !== Math.round(cssW * dpr) || meterCanvas.height !== Math.round(cssH * dpr)) {
-    meterCanvas.width = Math.round(cssW * dpr);
-    meterCanvas.height = Math.round(cssH * dpr);
-  }
+  const cssW = meterCssW;
+  const cssH = meterCssH;
+  syncMeterCanvasSize();
   meterCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
   meterCtx.clearRect(0, 0, cssW, cssH);
 
@@ -325,13 +367,16 @@ function drawMeter(active) {
     }
     meterCtx.fillRect(x, y, barW, h);
   }
+  meterDirty = false;
 }
 
 function animateMeter() {
   if (!isRecording) return;
   const elapsedSec = (performance.now() - recordStartMs) / 1000;
   updateTimerDisplay(elapsedSec);
-  drawMeter(true);
+  if (meterDirty) {
+    drawMeter(true);
+  }
   rafId = requestAnimationFrame(animateMeter);
 }
 
@@ -473,6 +518,9 @@ async function startRecording() {
 
     meterHistory.fill(0);
     latestRms = 0;
+    meterDirty = true;
+    lastTimerText = "";
+    lastProgressWidth = "";
 
     workletNode.port.onmessage = (event) => {
       const { pcm, rms } = event.data;
@@ -480,6 +528,7 @@ async function startRecording() {
       // Shift history left and push compressed visual level
       meterHistory.copyWithin(0, 1);
       meterHistory[METER_BARS - 1] = Math.min(1.0, Math.sqrt(rms * 5.0));
+      meterDirty = true;
       worker.postMessage({ type: "AUDIO_CHUNK", pcm }, [pcm.buffer]);
     };
 
@@ -542,7 +591,7 @@ function stopRecording(runFinalAnalysis) {
     resultPhaseEl.classList.remove("is-final");
     resultPhaseEl.classList.add("is-processing");
     resultsListEl.classList.add("is-processing");
-    progressFillEl.style.width = "10%";
+    setProgressWidth("10%");
     if (rafId !== null) {
       cancelAnimationFrame(rafId);
       rafId = null;

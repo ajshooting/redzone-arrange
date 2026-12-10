@@ -7,10 +7,19 @@
  *   4. matchPartial & matchFinal recover a planted shifted song (+4 semitones) at Rank 1
  */
 
-import { TARGET_SR, extractAudioFeaturesJS, resampleToTarget } from "../extension/dsp.js";
+import {
+  POOLED_FPS,
+  StreamingAudioExtractor,
+  TARGET_SR,
+  extractAudioFeaturesJS,
+  filterTopKChroma,
+  normalizeFramewise,
+  resampleToTarget,
+} from "../extension/dsp.js";
 import {
   DEFAULT_CONFIG,
   applyPiecewiseShift,
+  clearSessionCaches,
   compressShiftPath,
   computeHubnessPenalties,
   matchFinal,
@@ -184,3 +193,98 @@ for (let i = 0; i < db.tracks.length; i++) {
   assert(penJoint[i] >= 0 && penMc[i] >= 0, "hubness penalty must be non-negative");
 }
 log(`PASS: one-sided hubness calibration (HINA penMc=${penMc[hinaIdx].toFixed(3)}, RED=${penMc[redIdx].toFixed(3)}, PETAN=${penMc[petanIdx].toFixed(3)})`);
+
+// 7. StreamingAudioExtractor parity with batch extractAudioFeaturesJS + non-destructive snapshots + rolling cap
+for (const sr of [48000, 44100]) {
+  const dur = 4.0;
+  const n = Math.round(sr * dur);
+  const pcm = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = i / sr;
+    pcm[i] = 0.45 * Math.sin(2 * Math.PI * 440.0 * t) + 0.3 * Math.sin(2 * Math.PI * 659.255 * t);
+  }
+  const batch = extractAudioFeaturesJS(pcm, sr);
+  const ext = new StreamingAudioExtractor(sr, 120);
+  let tookPartial = false;
+  for (let off = 0; off < n; off += 4096) {
+    ext.pushChunk(pcm.subarray(off, Math.min(n, off + 4096)));
+    if (!tookPartial && off >= sr * 2.0) {
+      const pFeat = ext.extractFeatures(2.0);
+      assert(pFeat.frames > 20, `streaming partial snapshot too short for sr=${sr}`);
+      tookPartial = true;
+    }
+  }
+  const streamed = ext.extractFeatures(0);
+  assert(streamed.frames === batch.frames, `streaming frames mismatch sr=${sr}: ${streamed.frames} vs ${batch.frames}`);
+  let maxStreamDiff = 0.0;
+  for (const key of ["allCorr", "melodyCorr", "melodyContrast", "dtwChroma"]) {
+    for (let i = 0; i < batch[key].length; i++) {
+      const d = Math.abs(batch[key][i] - streamed[key][i]);
+      if (d > maxStreamDiff) maxStreamDiff = d;
+    }
+  }
+  assert(maxStreamDiff < 1e-5, `streaming vs batch maxDiff=${maxStreamDiff} for sr=${sr}`);
+}
+{
+  const sr = 48000;
+  const ext = new StreamingAudioExtractor(sr, 6);
+  const pcm = new Float32Array(sr * 10);
+  for (let i = 0; i < pcm.length; i++) pcm[i] = 0.4 * Math.sin(2 * Math.PI * 523.25 * (i / sr));
+  for (let off = 0; off < pcm.length; off += 4096) {
+    ext.pushChunk(pcm.subarray(off, Math.min(pcm.length, off + 4096)));
+  }
+  const capped = ext.extractFeatures(0);
+  assert(capped.durationSec <= 6.05 && capped.frames >= 125 && capped.frames <= 135, `rolling cap failed: dur=${capped.durationSec} frames=${capped.frames}`);
+}
+log("PASS: StreamingAudioExtractor exact batch parity, non-destructive partial snapshot & rolling cap");
+
+// 8. Long-clip (30s) Overlap-Save 2D-FFT path recovery with mid-song modulation & cache cleanup
+{
+  const longFrames = Math.round(30 * POOLED_FPS); // 646 frames > OS_NFFT(512) -> exercises Overlap-Save path
+  const aAll = new Float32Array(12 * longFrames);
+  const aMel = new Float32Array(12 * longFrames);
+  const aCon = new Float32Array(12 * longFrames);
+  const aDtw = new Float32Array(12 * longFrames);
+  let seed = 12345;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  for (let i = 0; i < 12 * longFrames; i++) {
+    const r = rand() * 0.12;
+    aAll[i] = r;
+    aMel[i] = r;
+    aCon[i] = r * 0.5;
+    aDtw[i] = r;
+  }
+  const offset = Math.floor((longFrames - target.frames) / 2);
+  const halfT = Math.floor(target.frames / 2);
+  for (let t = 0; t < target.frames; t++) {
+    const sh = t < halfT ? -2 : 1;
+    const r = ((sh % 12) + 12) % 12;
+    for (let p = 0; p < 12; p++) {
+      const sp = (p - r + 12) % 12;
+      const dst = p * longFrames + offset + t;
+      const src = sp * target.frames + t;
+      aAll[dst] += target.weighted[src];
+      aMel[dst] += target.melody[src];
+      aCon[dst] += target.contrast[src];
+      aDtw[dst] += target.weighted[src];
+    }
+  }
+  const longFeat = {
+    allCorr: normalizeFramewise(aAll, longFrames),
+    melodyCorr: normalizeFramewise(aMel, longFrames),
+    melodyContrast: normalizeFramewise(aCon, longFrames),
+    dtwChroma: normalizeFramewise(filterTopKChroma(aDtw, longFrames, 3), longFrames),
+    frames: longFrames,
+    durationSec: 30.0,
+  };
+  const longFinal = matchFinal(longFeat, db);
+  clearSessionCaches(db);
+  assert(
+    longFinal[0].name === target.name && JSON.stringify(longFinal[0].shiftPath) === JSON.stringify([-2, 1]),
+    `30s Overlap-Save recovery failed: ${JSON.stringify(longFinal[0])}`
+  );
+  log(`PASS: 30s Overlap-Save 2D-FFT recovery (${longFinal[0].name}, path=${JSON.stringify(longFinal[0].shiftPath)}, conf=${longFinal[0].confidence}%)`);
+}
