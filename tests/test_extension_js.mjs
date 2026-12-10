@@ -22,7 +22,9 @@ import {
   clearSessionCaches,
   compressShiftPath,
   computeHubnessPenalties,
+  createLiveSmoother,
   evalPartialShard,
+  liveSubWindowRanges,
   evalStage1aShard,
   evalStage1bRefineShard,
   evalStage2DtwShard,
@@ -134,6 +136,76 @@ assert(partialRes[0].name === target.name && partialRes[0].shift === shift, `mat
 const finalRes = matchFinal(plantedFeat, db);
 assert(finalRes[0].name === target.name && finalRes[0].shift === shift, `matchFinal failed: ${JSON.stringify(finalRes[0])}`);
 log(`PASS: matchPartial & matchFinal recovered ${target.name} (+${shift} semitones, conf=${finalRes[0].confidence}%)`);
+
+// 4b. Live window straddling the template loop seam (last 5 s + first 5 s) still ranks first
+{
+  const half = 108; // ~5 s each side
+  const seamLen = 2 * half;
+  const seam = (src) => {
+    const out = new Float32Array(12 * seamLen);
+    const r = ((shift % 12) + 12) % 12;
+    for (let p = 0; p < 12; p++) {
+      const srcP = (p - r + 12) % 12;
+      for (let t = 0; t < seamLen; t++) {
+        const ft = t < half ? target.frames - half + t : t - half;
+        out[p * seamLen + t] = src[srcP * target.frames + ft];
+      }
+    }
+    return out;
+  };
+  const seamFeat = {
+    allCorr: seam(target.weighted),
+    melodyCorr: seam(target.melody),
+    melodyContrast: seam(target.contrast),
+    dtwChroma: seam(target.weighted),
+    frames: seamLen,
+    durationSec: seamLen / 21.533203125,
+  };
+  const seamRes = matchPartial(seamFeat, db);
+  assert(seamRes[0].name === target.name && seamRes[0].shift === shift, `loop-seam matchPartial failed: ${JSON.stringify(seamRes[0])}`);
+  const noLoop = matchPartial(seamFeat, db, { ...DEFAULT_CONFIG, partialLoopTemplates: false });
+  const noLoopRank = noLoop.findIndex((r) => r.name === target.name) + 1;
+  log(`PASS: loop-seam live window recovered ${target.name} (rank 1 with looped templates; rank ${noLoopRank} without)`);
+  clearSessionCaches(db);
+}
+
+// 4c. Live smoother: one noisy update must not flip the top song; a real switch is followed quickly
+{
+  const sm = createLiveSmoother(DEFAULT_CONFIG);
+  const mk = (best) =>
+    ["A", "B", "C", "D", "E"].map((f) => ({ filename: f, name: f, score: f === best ? -3 : 0, evidence: f === best ? -3 : f === "B" ? -1 : 0 }));
+  // Near-tie flicker: C edges out A by 0.4 for a single update
+  const nearTie = ["A", "B", "C", "D", "E"].map((f) => ({ filename: f, name: f, score: 0, evidence: f === "C" ? -1.6 : f === "A" ? -1.2 : 0 }));
+  let t = 0;
+  let top = null;
+  for (let k = 0; k < 8; k++) top = sm.update(mk("A"), (t += 0.5))[0].filename;
+  assert(top === "A", `smoother warm-up top=${top}`);
+  const noisy = sm.update(nearTie, (t += 0.5))[0].filename;
+  assert(noisy === "A", `one noisy update flipped the top song to ${noisy}`);
+  let switchedAfter = -1;
+  for (let k = 1; k <= 10; k++) {
+    if (sm.update(mk("C"), (t += 0.5))[0].filename === "C") {
+      switchedAfter = k;
+      break;
+    }
+  }
+  assert(switchedAfter > 0 && switchedAfter <= 4, `smoother switch took ${switchedAfter} updates`);
+  sm.reset();
+  assert(sm.update(mk("D"), 0.5)[0].filename === "D", "smoother reset");
+  log(`PASS: live smoother ignores a single near-tie flicker and follows a real switch within ${switchedAfter + 1} updates`);
+}
+
+// 4d. Live sub-window layout: short windows and the unlooped whole-session window stay whole
+{
+  const fps = 21.533203125;
+  assert(liveSubWindowRanges(Math.round(10 * fps)) === null, "10 s window should be matched whole");
+  assert(liveSubWindowRanges(Math.round(60 * fps)) === null, "60 s window should be matched whole (unlooped)");
+  const f20 = Math.round(20 * fps);
+  const r20 = liveSubWindowRanges(f20);
+  assert(r20 && r20.length === 3 && r20[0][1] === f20 && r20[r20.length - 1][0] === 0, `20 s sub-windows ${JSON.stringify(r20)}`);
+  for (const [a, b] of r20) assert(b - a === Math.round(10 * fps), "sub-window length must be 10 s");
+  log(`PASS: live sub-window layout (20 s -> ${r20.length} x 10 s, newest first)`);
+}
 
 // 5. Harsh 3-modulation 6-second recovery (0 -> +2 -> +4 -> -5 across 4 quarters)
 const modTarget = db.tracks.find((t) => t.name === "LUNATE ZONE") || db.tracks[1];

@@ -39,6 +39,24 @@ export const DEFAULT_CONFIG = Object.freeze({
   rateStep: 0.04,
   stage1RefineTopK: 24,
   partialRates: [0.94, 1.0, 1.06],
+  // Live (partial) matching aligns each window against two back-to-back copies of the template
+  // so windows straddling the loop seam (template end -> start) still match in one piece.
+  partialLoopTemplates: true,
+  // Up to 7 Viterbi blocks (~1.5 s each) per live window so key changes inside it are tracked.
+  partialMaxBlocks: 7,
+  // Live windows longer than one template loop (~11.6 s) are judged as overlapping ~10 s
+  // sub-windows (each song keeps its best one); beyond liveSubWindowMaxSec (the "whole
+  // session" setting) a single window is matched without looping, which then reliably
+  // contains whole loops of the song.
+  liveSubWindowSec: 10.0,
+  liveSubWindowHopSec: 5.0,
+  liveSubWindowMaxSec: 30.5,
+  // Live ranking smoothing across successive updates (see createLiveSmoother).
+  liveSmoothing: true,
+  liveEvidenceJointWeight: 0.9,
+  liveBeliefBeta: 4.0,
+  liveBetaStepExponent: 0.3,
+  liveSwitchTauSec: 3.0,
   windowRates: [0.9, 0.95, 1.0, 1.05, 1.1],
   windowSec: 6.0,
   windowHopSec: 3.0,
@@ -218,6 +236,11 @@ export function clearSessionCaches(db) {
     for (const st of tr.stretchCache.values()) {
       if (st.fullFft2dCache) st.fullFft2dCache.clear();
     }
+    if (tr.loopedTrack) {
+      for (const st of tr.loopedTrack.stretchCache.values()) {
+        if (st.fullFft2dCache) st.fullFft2dCache.clear();
+      }
+    }
   }
 }
 
@@ -338,6 +361,47 @@ function getStretchedTrack(track, rate) {
   };
   track.stretchCache.set(key, cached);
   return cached;
+}
+
+/**
+ * Two back-to-back copies of a template (lazily built, cached on the track).
+ *
+ * Each fingerprint is one loop of its song, while arrangements repeat that loop, so a
+ * short live window often spans the seam from the template's end back to its start.
+ * A non-circular correlation can only align such a window halfway; aligning against the
+ * doubled template lets it match in one piece. Per-frame normalization is preserved.
+ */
+function getLoopedTrack(track) {
+  if (track.loopedTrack) return track.loopedTrack;
+  const F = track.frames;
+  const nF = 2 * F;
+  const tile = (src) => {
+    const out = new Float32Array(12 * nF);
+    for (let p = 0; p < 12; p++) {
+      const row = src.subarray(p * F, (p + 1) * F);
+      out.set(row, p * nF);
+      out.set(row, p * nF + F);
+    }
+    return out;
+  };
+  track.loopedTrack = {
+    globalIdx: track.globalIdx,
+    name: track.name,
+    filename: track.filename,
+    frames: nF,
+    weighted: tile(track.weighted),
+    melody: tile(track.melody),
+    contrast: tile(track.contrast),
+    stretchCache: new Map(),
+  };
+  return track.loopedTrack;
+}
+
+function partialTrack(track, cfg, audioFrames) {
+  const loop =
+    cfg.partialLoopTemplates &&
+    audioFrames <= Math.round((cfg.liveSubWindowMaxSec ?? Infinity) * POOLED_FPS);
+  return loop ? getLoopedTrack(track) : track;
 }
 
 /**
@@ -2430,12 +2494,12 @@ export function matchPartial(audioFeat, db, cfg = DEFAULT_CONFIG) {
   for (let i = 0; i < n; i++) {
     const res = jointCorrDetails(
       audioFeat,
-      tracks[i],
+      partialTrack(tracks[i], cfg, audioFeat.frames),
       cfg,
       cfg.partialRates,
       true,
       audioFftCache,
-      4,
+      cfg.partialMaxBlocks ?? 4,
       false // allShift is unused in matchPartial
     );
     details[i] = res;
@@ -2455,6 +2519,7 @@ export function matchPartial(audioFeat, db, cfg = DEFAULT_CONFIG) {
       name: tracks[i].name,
       filename: tracks[i].filename,
       score,
+      evidence: liveEvidence(zJoint[i], zMc[i], cfg),
       shift,
       shiftPath,
       similarity: jointRaw[i],
@@ -2462,6 +2527,121 @@ export function matchPartial(audioFeat, db, cfg = DEFAULT_CONFIG) {
   }
   ranked.sort((a, b) => a.score - b.score);
   return attachConfidence(ranked);
+}
+
+/**
+ * Sub-window ranges [start, end) for a live window, or null when it is matched as one window
+ * (short enough for one looped match, or long enough for the unlooped whole-window match).
+ * Sub-windows are laid out from the newest audio backwards so the latest ~10 s is always one.
+ */
+export function liveSubWindowRanges(frames, cfg = DEFAULT_CONFIG) {
+  const sub = Math.round(cfg.liveSubWindowSec * POOLED_FPS);
+  const hop = Math.max(1, Math.round(cfg.liveSubWindowHopSec * POOLED_FPS));
+  const maxFrames = Math.round(cfg.liveSubWindowMaxSec * POOLED_FPS);
+  if (!(sub > 0) || frames <= sub + Math.round(0.5 * POOLED_FPS) || frames > maxFrames) return null;
+  const ranges = [];
+  for (let s = frames - sub; s > 0; s -= hop) ranges.push([s, s + sub]);
+  ranges.push([0, sub]);
+  return ranges;
+}
+
+export function sliceLiveWindow(audioFeat, start, end) {
+  return sliceAudioFeat(audioFeat, start, end);
+}
+
+/**
+ * Merge per-sub-window live rankings: every song keeps its best (lowest) score and evidence,
+ * with the shift details of the sub-window where it matched best.
+ */
+export function combineLiveSubWindows(rankedLists) {
+  const best = new Map();
+  for (const list of rankedLists) {
+    for (const r of list) {
+      const cur = best.get(r.filename);
+      if (!cur) {
+        best.set(r.filename, { ...r });
+        continue;
+      }
+      const evidence = Math.min(cur.evidence, r.evidence);
+      if (r.score < cur.score) best.set(r.filename, { ...r, evidence });
+      else cur.evidence = evidence;
+    }
+  }
+  const ranked = Array.from(best.values());
+  ranked.sort((a, b) => a.score - b.score);
+  return attachConfidence(ranked);
+}
+
+/** Single-thread live matching with the sub-window rule (worker pool does the same per shard). */
+export function matchPartialLive(audioFeat, db, cfg = DEFAULT_CONFIG) {
+  const ranges = liveSubWindowRanges(audioFeat.frames, cfg);
+  if (!ranges) return matchPartial(audioFeat, db, cfg);
+  return combineLiveSubWindows(ranges.map(([s, e]) => matchPartial(sliceAudioFeat(audioFeat, s, e), db, cfg)));
+}
+
+// Evidence weight of one update. Successive windows overlap heavily, so an update carries
+// only a little more evidence when updates are sparser: weight ~ dt^0.3 (tuned on 0.5/1/2 s).
+function liveBetaForStep(cfg, dt) {
+  const step = Math.min(Math.max(dt === null ? 1.0 : dt, 0.25), 3.0);
+  return cfg.liveBeliefBeta * Math.pow(step, cfg.liveBetaStepExponent ?? 0.3);
+}
+
+// Per-window evidence for the live smoother (lower is better, like `score`).
+function liveEvidence(zJoint, zMc, cfg) {
+  const w = cfg.liveEvidenceJointWeight ?? 0.62;
+  return w * zJoint + (1.0 - w) * zMc;
+}
+
+/**
+ * Temporal smoothing of live (partial) rankings.
+ *
+ * Successive live windows overlap almost completely, so ranking each update on its own makes
+ * the top candidate flicker. This keeps a forward-filtered belief over "which song is playing"
+ * (an HMM whose song may switch with hazard 1 / liveSwitchTauSec per second) and re-ranks each
+ * update by that belief. Each item keeps its per-window `confidence`: that one stays calibrated,
+ * whereas the belief itself is over-confident, so it is used for ordering only.
+ *
+ * update(ranked, tSec): `ranked` from matchPartial / mergePartialShards, `tSec` = audio time.
+ */
+export function createLiveSmoother(cfg = DEFAULT_CONFIG) {
+  let belief = null; // Map<filename, probability>
+  let lastT = null;
+  return {
+    reset() {
+      belief = null;
+      lastT = null;
+    },
+    update(ranked, tSec) {
+      if (!cfg.liveSmoothing || !ranked || ranked.length === 0) return ranked;
+      const n = ranked.length;
+      const dt = lastT === null ? null : Math.max(0.0, tSec - lastT);
+      lastT = tSec;
+      const pSwitch = dt === null ? 1.0 : 1.0 - Math.exp(-dt / Math.max(cfg.liveSwitchTauSec, 1e-3));
+      const beta = liveBetaForStep(cfg, dt);
+
+      let minEv = Infinity;
+      for (const r of ranked) {
+        const ev = Number.isFinite(r.evidence) ? r.evidence : r.score;
+        if (ev < minEv) minEv = ev;
+      }
+      const next = new Map();
+      let sum = 0.0;
+      for (const r of ranked) {
+        const prev = belief && belief.has(r.filename) ? belief.get(r.filename) : 1.0 / n;
+        const prior = (1.0 - pSwitch) * prev + pSwitch / n;
+        const ev = Number.isFinite(r.evidence) ? r.evidence : r.score;
+        const v = prior * Math.exp(-beta * (ev - minEv));
+        next.set(r.filename, v);
+        sum += v;
+      }
+      for (const [k, v] of next) next.set(k, Math.max(v / sum, 1e-12));
+      belief = next;
+
+      const order = ranked.map((r, i) => ({ r, i, b: next.get(r.filename) }));
+      order.sort((x, y) => y.b - x.b || x.i - y.i);
+      return order.map((o) => o.r);
+    },
+  };
 }
 
 /**
@@ -2771,12 +2951,12 @@ export function evalPartialShard(audioFeat, shardTracks, penJoint, penMc, cfg = 
     const gIdx = tr.globalIdx;
     const res = jointCorrDetails(
       audioFeat,
-      tr,
+      partialTrack(tr, cfg, audioFeat.frames),
       cfg,
       cfg.partialRates,
       true,
       audioFftCache,
-      4,
+      cfg.partialMaxBlocks ?? 4,
       false
     );
     items[k] = {
@@ -2822,6 +3002,7 @@ export function mergePartialShards(tracksMeta, shardItemLists, cfg = DEFAULT_CON
       name: tracksMeta[i].name,
       filename: tracksMeta[i].filename,
       score,
+      evidence: liveEvidence(zJoint[i], zMc[i], cfg),
       shift,
       shiftPath: it.confirmedShiftPath,
       similarity: jointRaw[i],

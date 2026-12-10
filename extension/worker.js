@@ -16,9 +16,12 @@ import { StreamingAudioExtractor, TARGET_SR } from "./dsp.js";
 import {
   DEFAULT_CONFIG,
   clearSessionCaches,
+  combineLiveSubWindows,
   computeHubnessPenalties,
+  createLiveSmoother,
+  liveSubWindowRanges,
   matchFinal,
-  matchPartial,
+  matchPartialLive,
   mergeFinalShards,
   mergePartialShards,
   mergeStage1AndSelectShortlist,
@@ -26,6 +29,7 @@ import {
   parseFingerprintsHeader,
   selectStage1RefineTargets,
   shouldUseMultiWindow,
+  sliceLiveWindow,
 } from "./matcher.js";
 
 let singleDb = null; // Used only when nested Worker pool is unavailable
@@ -41,6 +45,8 @@ let isBusy = false;
 let finalRequested = false;
 let pendingPartialPromise = null;
 let sessionGen = 0;
+// Live rankings are smoothed across updates within a session (reset on START).
+const liveSmoother = createLiveSmoother(DEFAULT_CONFIG);
 
 function terminatePool() {
   if (!pool) return;
@@ -161,8 +167,19 @@ async function clearAllSessionCaches() {
 
 async function runMatchPartial(feat) {
   if (!pool) {
-    return matchPartial(feat, singleDb, DEFAULT_CONFIG);
+    return matchPartialLive(feat, singleDb, DEFAULT_CONFIG);
   }
+  // Long live windows are judged as ~10 s sub-windows (see liveSubWindowRanges in matcher.js).
+  const ranges = liveSubWindowRanges(feat.frames, DEFAULT_CONFIG);
+  if (ranges) {
+    const lists = [];
+    for (const [s, e] of ranges) lists.push(await runMatchPartialWindow(sliceLiveWindow(feat, s, e)));
+    return combineLiveSubWindows(lists);
+  }
+  return runMatchPartialWindow(feat);
+}
+
+async function runMatchPartialWindow(feat) {
   const lightFeat = {
     allCorr: feat.allCorr,
     melodyCorr: feat.melodyCorr,
@@ -302,6 +319,7 @@ self.onmessage = async (event) => {
     rollingMaxSec = Math.max(6, msg.rollingMaxSec || 120);
     partialWindowSec = msg.partialWindowSec > 0 ? msg.partialWindowSec : 0;
     extractor = new StreamingAudioExtractor(inputSr, rollingMaxSec);
+    liveSmoother.reset();
     isBusy = false;
     return;
   }
@@ -369,6 +387,7 @@ self.onmessage = async (event) => {
         const matchMs = Math.round(performance.now() - t1);
 
         if (myGen === sessionGen && !finalRequested) {
+          const smoothed = liveSmoother.update(ranked, totalDurationSec);
           self.postMessage({
             type: "PARTIAL_RESULT",
             silent: false,
@@ -379,7 +398,7 @@ self.onmessage = async (event) => {
             targetSr: TARGET_SR,
             dspMs,
             matchMs,
-            top5: ranked.slice(0, 5),
+            top5: smoothed.slice(0, 5),
           });
         }
       } catch (err) {
