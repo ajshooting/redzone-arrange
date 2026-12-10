@@ -10,4 +10,5 @@ zone_sounds2/*
 ZONES_midi/*
 
 .DS_Store
+dist/
 

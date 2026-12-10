@@ -19,6 +19,17 @@ import {
   subseqDtwScore,
 } from "../extension/matcher.js";
 
+const log = typeof print === "function" ? print : console.log;
+
+async function readBinaryFile(path) {
+  if (typeof readFile === "function") {
+    return readFile(path, "binary").buffer;
+  }
+  const fs = await import("node:fs");
+  const buf = fs.readFileSync(path);
+  return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+}
+
 function assert(cond, msg) {
   if (!cond) throw new Error(`Assertion failed: ${msg}`);
 }
@@ -52,17 +63,17 @@ for (const sr of [48000, 44100, 96000, 22050, 16000]) {
   const top2 = new Set([order[0][0], order[1][0]]);
   assert(top2.has(9) && top2.has(4), `sr=${sr} expected top2 {9(A), 4(E)}, got ${JSON.stringify(order.slice(0, 3))}`);
 }
-print("PASS: multi-sample-rate resampling (48k/44.1k/96k/22.05k/16k -> 22.05kHz)");
+log("PASS: multi-sample-rate resampling (48k/44.1k/96k/22.05k/16k -> 22.05kHz)");
 
 // 2. RZFP binary loading
-const fpBuf = readFile("extension/data/fingerprints.bin", "binary").buffer;
+const fpBuf = await readBinaryFile("extension/data/fingerprints.bin");
 const db = parseFingerprints(fpBuf);
 assert(db.tracks.length === 52, `expected 52 tracks, got ${db.tracks.length}`);
 for (const tr of db.tracks) {
   assert(tr.frames > 20, `track ${tr.name} too short: ${tr.frames}`);
   assert(tr.weighted.length === 12 * tr.frames, "weighted length mismatch");
 }
-print("PASS: parseFingerprints (52 tracks valid)");
+log("PASS: parseFingerprints (52 tracks valid)");
 
 // 3. DTW silent-frame safety
 const dummyT = 40;
@@ -73,7 +84,7 @@ const mCh = aCh.slice();
 for (let p = 0; p < 12; p++) mCh[p * dummyT + (dummyT - 1)] = 0.0;
 const dtwSc = subseqDtwScore(aCh, dummyT, mCh, dummyT, 0);
 assert(Number.isFinite(dtwSc) && dtwSc < 0.1, `expected finite low DTW with silent frame, got ${dtwSc}`);
-print("PASS: subseqDtwScore silent-frame safety");
+log("PASS: subseqDtwScore silent-frame safety");
 
 // 4. Planted +4 semitone recovery on matchPartial & matchFinal
 const target = db.tracks.find((t) => t.name === "ILLUSION ZONE") || db.tracks[0];
@@ -102,7 +113,7 @@ const partialRes = matchPartial(plantedFeat, db);
 assert(partialRes[0].name === target.name && partialRes[0].shift === shift, `matchPartial failed: ${JSON.stringify(partialRes[0])}`);
 const finalRes = matchFinal(plantedFeat, db);
 assert(finalRes[0].name === target.name && finalRes[0].shift === shift, `matchFinal failed: ${JSON.stringify(finalRes[0])}`);
-print(`PASS: matchPartial & matchFinal recovered ${target.name} (+${shift} semitones, conf=${finalRes[0].confidence}%)`);
+log(`PASS: matchPartial & matchFinal recovered ${target.name} (+${shift} semitones, conf=${finalRes[0].confidence}%)`);
 
 // 5. Harsh 3-modulation 6-second recovery (0 -> +2 -> +4 -> -5 across 4 quarters)
 const modTarget = db.tracks.find((t) => t.name === "LUNATE ZONE") || db.tracks[1];
@@ -158,7 +169,7 @@ for (let p = 0; p < 12; p++) {
 }
 assert(maxDiff < 1e-6, `applyPiecewiseShift maxDiff=${maxDiff}`);
 assert(JSON.stringify(compressShiftPath([0, 0, 2, 2, 4])) === JSON.stringify([0, 2, 4]), "compressShiftPath failed");
-print(`PASS: 3-modulation 6s JS recovery (${modTarget.name}, path=${JSON.stringify(modFinal[0].shiftPath)}, conf=${modFinal[0].confidence}%)`);
+log(`PASS: 3-modulation 6s JS recovery (${modTarget.name}, path=${JSON.stringify(modFinal[0].shiftPath)}, conf=${modFinal[0].confidence}%)`);
 
 // 6. One-sided hubness & template-length calibration metadata check
 const { penJoint, penMc } = computeHubnessPenalties(db.tracks, DEFAULT_CONFIG);
@@ -172,4 +183,4 @@ assert(penMc[petanIdx] >= 0.015, `expected 24s PETAN length penalty >= 0.015, go
 for (let i = 0; i < db.tracks.length; i++) {
   assert(penJoint[i] >= 0 && penMc[i] >= 0, "hubness penalty must be non-negative");
 }
-print(`PASS: one-sided hubness calibration (HINA penMc=${penMc[hinaIdx].toFixed(3)}, RED=${penMc[redIdx].toFixed(3)}, PETAN=${penMc[petanIdx].toFixed(3)})`);
+log(`PASS: one-sided hubness calibration (HINA penMc=${penMc[hinaIdx].toFixed(3)}, RED=${penMc[redIdx].toFixed(3)}, PETAN=${penMc[petanIdx].toFixed(3)})`);

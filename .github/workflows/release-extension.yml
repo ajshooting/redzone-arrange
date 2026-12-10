@@ -1,0 +1,173 @@
+name: Release Chrome Extension
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish_mode:
+        description: "Chrome Web Store への公開方式"
+        type: choice
+        default: publish
+        options:
+          - publish
+          - draft
+          - staged
+          - github_only
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate manifest version and tag
+        id: meta
+        run: |
+          MANIFEST_VER="$(node -p 'JSON.parse(require("node:fs").readFileSync("extension/manifest.json", "utf8")).version')"
+          echo "version=${MANIFEST_VER}" >> "$GITHUB_OUTPUT"
+          echo "Manifest version: ${MANIFEST_VER}"
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            echo "Tag version: ${TAG_VER}"
+            if [[ "${TAG_VER}" != "${MANIFEST_VER}" ]]; then
+              echo "::error::Tag (${GITHUB_REF_NAME}) does not match extension/manifest.json version (${MANIFEST_VER})."
+              exit 1
+            fi
+          fi
+
+          PUBLISH_MODE="${{ inputs.publish_mode }}"
+          if [[ -z "${PUBLISH_MODE}" ]]; then
+            PUBLISH_MODE="publish"
+          fi
+          echo "publish_mode=${PUBLISH_MODE}" >> "$GITHUB_OUTPUT"
+
+      - name: Run extension DSP & matcher unit tests
+        run: node tests/test_extension_js.mjs
+
+      - name: Package extension ZIP
+        id: pkg
+        run: |
+          chmod +x scripts/package_extension.sh
+          ZIP_PATH="dist/redzone-arrange-extension-v${{ steps.meta.outputs.version }}.zip"
+          ./scripts/package_extension.sh "${ZIP_PATH}"
+          echo "zip_path=${ZIP_PATH}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload ZIP as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: redzone-arrange-extension-v${{ steps.meta.outputs.version }}
+          path: ${{ steps.pkg.outputs.zip_path }}
+
+      - name: Create GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          ZIP_PATH="${{ steps.pkg.outputs.zip_path }}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ZIP_PATH}" --clobber
+          else
+            gh release create "${TAG}" "${ZIP_PATH}" \
+              --title "RED ZONE Arrange Identifier ${TAG}" \
+              --generate-notes
+          fi
+
+      - name: Check Chrome Web Store credentials
+        id: cws_check
+        env:
+          CWS_SA: ${{ secrets.CWS_SERVICE_ACCOUNT_JSON }}
+          CWS_PUB: ${{ secrets.CWS_PUBLISHER_ID }}
+          CWS_EXT: ${{ secrets.CWS_EXTENSION_ID }}
+        run: |
+          if [[ "${{ steps.meta.outputs.publish_mode }}" == "github_only" ]]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping Chrome Web Store upload (publish_mode=github_only)."
+          elif [[ -n "${CWS_SA}" && -n "${CWS_PUB}" && -n "${CWS_EXT}" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::CWS_SERVICE_ACCOUNT_JSON / CWS_PUBLISHER_ID / CWS_EXTENSION_ID が未設定のため Chrome Web Store への自動アップロードをスキップしました。初回手動申請後に Secrets を登録するとタグ push で自動更新されます。"
+          fi
+
+      - name: Authenticate to Google Cloud (Chrome Web Store API v2)
+        if: steps.cws_check.outputs.enabled == 'true'
+        id: gcp_auth
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.CWS_SERVICE_ACCOUNT_JSON }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/chromewebstore
+          create_credentials_file: false
+
+      - name: Upload & Publish via Chrome Web Store API v2
+        if: steps.cws_check.outputs.enabled == 'true'
+        env:
+          ACCESS_TOKEN: ${{ steps.gcp_auth.outputs.access_token }}
+          PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
+          EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
+          ZIP_PATH: ${{ steps.pkg.outputs.zip_path }}
+          PUBLISH_MODE: ${{ steps.meta.outputs.publish_mode }}
+        run: |
+          set -euo pipefail
+
+          echo "Uploading ${ZIP_PATH} to Chrome Web Store API v2..."
+          UPLOAD_RESP="$(curl -sS -f -X POST \
+            -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+            -H "Content-Type: application/zip" \
+            --data-binary "@${ZIP_PATH}" \
+            "https://chromewebstore.googleapis.com/upload/v2/publishers/${PUBLISHER_ID}/items/${EXTENSION_ID}:upload")"
+
+          echo "Upload response: ${UPLOAD_RESP}"
+          UPLOAD_STATE="$(echo "${UPLOAD_RESP}" | jq -r '.uploadState // empty')"
+
+          if [[ "${UPLOAD_STATE}" == "IN_PROGRESS" ]]; then
+            echo "Upload is processing asynchronously; polling fetchStatus..."
+            for i in $(seq 1 12); do
+              sleep 5
+              STATUS_RESP="$(curl -sS -f -X GET \
+                -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+                "https://chromewebstore.googleapis.com/v2/publishers/${PUBLISHER_ID}/items/${EXTENSION_ID}:fetchStatus")"
+              echo "Status poll #${i}: ${STATUS_RESP}"
+              UPLOAD_STATE="$(echo "${STATUS_RESP}" | jq -r '.lastAsyncUploadState // empty')"
+              if [[ "${UPLOAD_STATE}" == "SUCCEEDED" || "${UPLOAD_STATE}" == "FAILED" ]]; then
+                break
+              fi
+            done
+          fi
+
+          if [[ "${UPLOAD_STATE}" != "SUCCEEDED" ]]; then
+            echo "::error::Chrome Web Store upload failed or did not finish (uploadState=${UPLOAD_STATE})."
+            exit 1
+          fi
+
+          if [[ "${PUBLISH_MODE}" == "draft" ]]; then
+            echo "Draft upload succeeded. Skipping publish (publish_mode=draft)."
+            exit 0
+          fi
+
+          PUBLISH_TYPE="DEFAULT_PUBLISH"
+          if [[ "${PUBLISH_MODE}" == "staged" ]]; then
+            PUBLISH_TYPE="STAGED_PUBLISH"
+          fi
+
+          echo "Submitting item for review (publishType=${PUBLISH_TYPE})..."
+          PUBLISH_RESP="$(curl -sS -f -X POST \
+            -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "{\"publishType\":\"${PUBLISH_TYPE}\"}" \
+            "https://chromewebstore.googleapis.com/v2/publishers/${PUBLISHER_ID}/items/${EXTENSION_ID}:publish")"
+
+          echo "Publish response: ${PUBLISH_RESP}"
