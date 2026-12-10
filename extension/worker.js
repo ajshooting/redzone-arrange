@@ -35,7 +35,7 @@ let nextReqId = 1;
 
 let inputSr = 48000;
 let rollingMaxSec = 120;
-let partialWindowSec = 0; // 0 = use entire retained session; >0 = use latest N seconds for partial updates
+let partialWindowSec = 0; // 0 = use entire retained session; >0 = use latest N seconds for partial updates (live-adjustable)
 let extractor = null;
 let isBusy = false;
 let finalRequested = false;
@@ -282,6 +282,7 @@ self.onmessage = async (event) => {
       self.postMessage({
         type: "READY",
         trackCount: tracksMeta.length,
+        trackNames: tracksMeta.map((m) => m.name),
         targetSr: TARGET_SR,
         workers: pool ? pool.length : 1,
       });
@@ -305,6 +306,12 @@ self.onmessage = async (event) => {
     return;
   }
 
+  // Live change of the partial window while monitoring (final always uses the whole session)
+  if (msg.type === "SET_PARTIAL_WINDOW") {
+    partialWindowSec = msg.partialWindowSec > 0 ? msg.partialWindowSec : 0;
+    return;
+  }
+
   if (msg.type === "AUDIO_CHUNK") {
     const pcm = msg.pcm;
     if (extractor && pcm && pcm.length > 0) {
@@ -314,11 +321,18 @@ self.onmessage = async (event) => {
   }
 
   if (msg.type === "ANALYZE_PARTIAL") {
-    if (!tracksMeta || isBusy || finalRequested) return;
+    // The side panel sends the next request only after a reply, so every early exit must answer.
+    if (!tracksMeta || isBusy || finalRequested) {
+      self.postMessage({ type: "PARTIAL_SKIPPED" });
+      return;
+    }
     const myGen = sessionGen;
     const curExt = extractor;
     const totalDurationSec = curExt ? curExt.totalDurationSec : 0.0;
-    if (!curExt || totalDurationSec < 2.0) return;
+    if (!curExt || totalDurationSec < 2.0) {
+      self.postMessage({ type: "PARTIAL_SKIPPED" });
+      return;
+    }
 
     isBusy = true;
     const task = (async () => {
@@ -335,6 +349,7 @@ self.onmessage = async (event) => {
               reason: "音声が検出されませんでした（タブが再生中か・ミュートされていないか確認してください）。",
               durationSec: analyzedSec,
               totalDurationSec,
+              windowSec: winSec,
               inputSr,
               targetSr: TARGET_SR,
               top5: [],
@@ -359,6 +374,7 @@ self.onmessage = async (event) => {
             silent: false,
             durationSec: feat.durationSec,
             totalDurationSec,
+            windowSec: winSec,
             inputSr,
             targetSr: TARGET_SR,
             dspMs,

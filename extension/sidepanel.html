@@ -41,21 +41,24 @@
             </div>
           </div>
 
-          <div class="control-row">
-            <span class="control-label">時間</span>
-            <div class="segmented" role="radiogroup" aria-label="録音時間">
-              <button type="button" class="seg-btn is-active" data-duration="0" aria-checked="true" role="radio">
-                連続
-              </button>
-              <button type="button" class="seg-btn" data-duration="6" aria-checked="false" role="radio">
-                6秒
-              </button>
-              <button type="button" class="seg-btn" data-duration="10" aria-checked="false" role="radio">
-                10秒
-              </button>
-              <button type="button" class="seg-btn" data-duration="15" aria-checked="false" role="radio">
-                15秒
-              </button>
+          <div class="control-row" title="リアルタイム推定に使う直近の音声の長さ（停止時の確定は常に録音全体）">
+            <span class="control-label" id="windowLabel">直近</span>
+            <div class="segmented" role="radiogroup" aria-labelledby="windowLabel">
+              <button type="button" class="seg-btn" data-window="5" aria-checked="false" role="radio">5s</button>
+              <button type="button" class="seg-btn is-active" data-window="10" aria-checked="true" role="radio">10s</button>
+              <button type="button" class="seg-btn" data-window="20" aria-checked="false" role="radio">20s</button>
+              <button type="button" class="seg-btn" data-window="30" aria-checked="false" role="radio">30s</button>
+              <button type="button" class="seg-btn" data-window="0" aria-checked="false" role="radio">全体</button>
+            </div>
+          </div>
+
+          <div class="control-row" title="候補ランキングを更新する間隔">
+            <span class="control-label" id="intervalLabel">更新</span>
+            <div class="segmented" role="radiogroup" aria-labelledby="intervalLabel">
+              <button type="button" class="seg-btn" data-interval="250" aria-checked="false" role="radio">0.25s</button>
+              <button type="button" class="seg-btn is-active" data-interval="500" aria-checked="true" role="radio">0.5s</button>
+              <button type="button" class="seg-btn" data-interval="1000" aria-checked="false" role="radio">1s</button>
+              <button type="button" class="seg-btn" data-interval="2000" aria-checked="false" role="radio">2s</button>
             </div>
           </div>
         </div>
@@ -80,6 +83,11 @@
           </li>
         </ol>
       </section>
+
+      <details id="zoneDetails" class="zone-details" hidden>
+        <summary class="zone-summary">対応 ZONE 一覧 <span id="zoneCount" class="zone-count"></span></summary>
+        <ul id="zoneList" class="zone-list"></ul>
+      </details>
 
       <footer class="footer">
         <span id="telemetryText" class="telemetry-text">22.05 kHz 基準 · ローカル信号処理</span>

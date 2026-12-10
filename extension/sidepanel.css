@@ -444,6 +444,72 @@ body {
   background: var(--accent);
 }
 
+/* Supported ZONE list */
+.zone-details {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+
+.zone-summary {
+  /* Removes the default triangle; the chevron below sits right before the label */
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: fit-content;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: color 160ms var(--ease);
+}
+
+.zone-summary::-webkit-details-marker {
+  display: none;
+}
+
+.zone-summary::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  flex-shrink: 0;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  /* Closed: point toward the inline end */
+  rotate: -45deg;
+  transition: rotate 160ms var(--ease);
+}
+
+.zone-details[open] > .zone-summary::before {
+  rotate: 45deg;
+}
+
+.zone-summary:hover {
+  color: var(--text);
+}
+
+.zone-count {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.75;
+}
+
+.zone-list {
+  list-style: none;
+  margin: 10px 0 2px;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+  gap: 1px 14px;
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.zone-list li {
+  padding: 3px 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* Footer */
 .footer {
   border-top: 1px solid var(--border);
@@ -462,7 +528,9 @@ body {
   .cta-btn,
   .cta-dot,
   .result-row,
-  .conf-bar-fill {
+  .conf-bar-fill,
+  .zone-summary,
+  .zone-summary::before {
     transition: none;
   }
 }

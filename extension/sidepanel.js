@@ -11,6 +11,8 @@
  *    reliably off the main thread without doubling volume.
  *  - Sends raw Float32 PCM + native sampleRate to worker.js for anti-aliased
  *    22050 Hz resampling and semi-realtime / final matching.
+ *  - Chrome focuses the side panel when it opens (and on every click inside it), so
+ *    YouTube-style playback keys pressed here are forwarded to the page's <video>.
  */
 
 const dbStatusEl = document.getElementById("dbStatus");
@@ -25,12 +27,22 @@ const resultsListEl = document.getElementById("resultsList");
 const telemetryTextEl = document.getElementById("telemetryText");
 const meterCanvas = document.getElementById("meterCanvas");
 const meterCtx = meterCanvas.getContext("2d");
+const zoneDetailsEl = document.getElementById("zoneDetails");
+const zoneCountEl = document.getElementById("zoneCount");
+const zoneListEl = document.getElementById("zoneList");
 
 const sourceButtons = Array.from(document.querySelectorAll("[data-source]"));
-const durationButtons = Array.from(document.querySelectorAll("[data-duration]"));
+const windowButtons = Array.from(document.querySelectorAll("[data-window]"));
+const intervalButtons = Array.from(document.querySelectorAll("[data-interval]"));
+
+// Continuous monitoring is the only mode: live ranking over the latest N seconds,
+// final ranking over the whole session (up to ROLLING_MAX_SEC) when stopped.
+const ROLLING_MAX_SEC = 120;
+const SETTINGS_KEY = "rz.monitorSettings.v1";
 
 let sourceMode = "tab"; // "tab" | "picker" | "mic"
-let targetDurationSec = 0; // 0 (continuous, default) | 6 | 10 | 15
+let partialWindowSec = 10; // 0 = whole session
+let partialIntervalMs = 500;
 let dbReady = false;
 let trackCount = 0;
 
@@ -43,7 +55,8 @@ let silentGain = null;
 
 let recordStartMs = 0;
 let partialTimerId = null;
-let autoStopTimerId = null;
+let partialInFlight = false; // one ANALYZE_PARTIAL at a time, so short intervals never pile up
+let lastPartialSentMs = 0;
 let rafId = null;
 
 // Rolling bar levels for crisp studio meter canvas
@@ -102,22 +115,26 @@ worker.onmessage = (event) => {
     dbStatusEl.textContent = `${trackCount}曲ロード済`;
     recordBtn.disabled = false;
     updateRecordButtonText();
+    renderZoneList(msg.trackNames);
+    return;
+  }
+
+  if (msg.type === "PARTIAL_SKIPPED") {
+    onPartialSettled();
     return;
   }
 
   if (msg.type === "PARTIAL_RESULT") {
+    onPartialSettled();
     if (!isRecording) return;
     if (msg.silent) {
       resultPhaseEl.textContent = `無音 (${msg.durationSec.toFixed(1)}s)`;
       resultPhaseEl.classList.remove("is-final");
       return;
     }
+    const winSec = msg.windowSec || 0;
     const modeLabel =
-      targetDurationSec === 0
-        ? msg.totalDurationSec > 10.2
-          ? "直近10s推定"
-          : "連続推定中"
-        : "推定中";
+      winSec === 0 ? "全体推定" : msg.totalDurationSec > winSec + 0.2 ? `直近${winSec}s推定` : "連続推定中";
     resultPhaseEl.textContent = `${modeLabel} (${msg.durationSec.toFixed(1)}s)`;
     resultPhaseEl.classList.remove("is-final");
     renderResults(msg.top5, false);
@@ -144,7 +161,7 @@ worker.onmessage = (event) => {
     }
     hideFeedback();
     const topConf = msg.top5 && msg.top5[0] ? msg.top5[0].confidence : 0;
-    const prefix = targetDurationSec === 0 ? "全体確定" : "確定";
+    const prefix = "全体確定";
     resultPhaseEl.textContent =
       topConf < 22
         ? `${prefix}・低確度 (${msg.durationSec.toFixed(1)}s)`
@@ -156,6 +173,7 @@ worker.onmessage = (event) => {
   }
 
   if (msg.type === "ERROR") {
+    partialInFlight = false;
     showFeedback(msg.message || "処理中にエラーが発生しました。");
     if (isRecording) {
       cleanupAudio();
@@ -191,25 +209,16 @@ function formatShift(shift, shiftPath) {
 }
 
 function updateRecordButtonText() {
-  if (isRecording) {
-    recordBtnText.textContent = targetDurationSec === 0 ? "停止して全体で確定" : "停止して確定";
-    return;
-  }
-  recordBtnText.textContent =
-    targetDurationSec === 0 ? "連続モニターを開始" : `${targetDurationSec}秒録音して判定`;
+  recordBtnText.textContent = isRecording ? "停止して全体で確定" : "連続モニターを開始";
+}
+
+function windowText() {
+  return partialWindowSec > 0 ? `直近${partialWindowSec}s` : "全体";
 }
 
 function updateTimerDisplay(elapsedSec) {
-  let nextText;
-  let nextWidth;
-  if (targetDurationSec === 0) {
-    nextText = elapsedSec > 0 ? `${elapsedSec.toFixed(1)}s (直近10s)` : "連続 · 直近10s";
-    nextWidth = isRecording ? "100%" : "0%";
-  } else {
-    const clamped = Math.min(elapsedSec, targetDurationSec);
-    nextText = `${clamped.toFixed(1)} / ${targetDurationSec.toFixed(1)}s`;
-    nextWidth = `${Math.min(100, (clamped / targetDurationSec) * 100).toFixed(2)}%`;
-  }
+  const nextText = elapsedSec > 0 ? `${elapsedSec.toFixed(1)}s (${windowText()})` : `連続 · ${windowText()}`;
+  const nextWidth = isRecording ? "100%" : "0%";
   if (nextText !== lastTimerText) {
     timerLabelEl.textContent = nextText;
     lastTimerText = nextText;
@@ -217,9 +226,62 @@ function updateTimerDisplay(elapsedSec) {
   setProgressWidth(nextWidth);
 }
 
+// Only the input source is locked while monitoring; window & interval apply live.
 function setControlsDisabled(disabled) {
   for (const b of sourceButtons) b.disabled = disabled;
-  for (const b of durationButtons) b.disabled = disabled;
+}
+
+function markActive(buttons, activeBtn) {
+  for (const b of buttons) {
+    const active = b === activeBtn;
+    b.classList.toggle("is-active", active);
+    b.setAttribute("aria-checked", String(active));
+  }
+}
+
+function loadSettings() {
+  let saved = null;
+  try {
+    saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "null");
+  } catch {
+    saved = null;
+  }
+  // Accept only values that still exist as buttons, so stale storage can't produce odd windows.
+  const winBtn = saved && windowButtons.find((b) => Number(b.dataset.window) === saved.windowSec);
+  if (winBtn) {
+    partialWindowSec = saved.windowSec;
+    markActive(windowButtons, winBtn);
+  }
+  const intBtn = saved && intervalButtons.find((b) => Number(b.dataset.interval) === saved.intervalMs);
+  if (intBtn) {
+    partialIntervalMs = saved.intervalMs;
+    markActive(intervalButtons, intBtn);
+  }
+}
+
+function saveSettings() {
+  try {
+    localStorage.setItem(
+      SETTINGS_KEY,
+      JSON.stringify({ windowSec: partialWindowSec, intervalMs: partialIntervalMs })
+    );
+  } catch {
+    // Storage unavailable: settings simply won't persist
+  }
+}
+
+function renderZoneList(names) {
+  if (!Array.isArray(names) || names.length === 0) return;
+  const sorted = names.slice().sort((a, b) => a.localeCompare(b, "en"));
+  zoneListEl.textContent = "";
+  for (const name of sorted) {
+    const li = document.createElement("li");
+    li.textContent = name;
+    li.title = name;
+    zoneListEl.appendChild(li);
+  }
+  zoneCountEl.textContent = `${sorted.length}曲`;
+  zoneDetailsEl.hidden = false;
 }
 
 function setIdleVisuals() {
@@ -246,15 +308,20 @@ function updateTelemetry(msg) {
   telemetryTextEl.textContent = `${inKhz} kHz → ${outKhz} kHz · ${trackCount}曲 · ${totalMs}ms`;
 }
 
-function renderResults(top5, isFinal) {
+function renderEmptyResults(text) {
   resultsListEl.textContent = "";
+  const li = document.createElement("li");
+  li.className = "empty-state";
+  li.textContent = text;
+  resultsListEl.appendChild(li);
+}
+
+function renderResults(top5, isFinal) {
   if (!top5 || top5.length === 0) {
-    const li = document.createElement("li");
-    li.className = "empty-state";
-    li.textContent = "候補が見つかりませんでした。";
-    resultsListEl.appendChild(li);
+    renderEmptyResults("候補が見つかりませんでした。");
     return;
   }
+  resultsListEl.textContent = "";
 
   top5.forEach((item, idx) => {
     const li = document.createElement("li");
@@ -438,15 +505,34 @@ async function acquireStream() {
   });
 }
 
+// --- Live partial-analysis scheduling ---
+// Each request waits for the worker's reply, then the next one fires `partialIntervalMs`
+// after the previous send (immediately if matching took longer than the interval).
+function schedulePartial(delayMs) {
+  if (partialTimerId !== null) clearTimeout(partialTimerId);
+  partialTimerId = setTimeout(requestPartial, Math.max(0, delayMs));
+}
+
+function requestPartial() {
+  partialTimerId = null;
+  if (!isRecording || partialInFlight) return;
+  partialInFlight = true;
+  lastPartialSentMs = performance.now();
+  worker.postMessage({ type: "ANALYZE_PARTIAL" });
+}
+
+function onPartialSettled() {
+  partialInFlight = false;
+  if (!isRecording) return;
+  schedulePartial(partialIntervalMs - (performance.now() - lastPartialSentMs));
+}
+
 function cleanupAudio() {
   if (partialTimerId !== null) {
-    clearInterval(partialTimerId);
+    clearTimeout(partialTimerId);
     partialTimerId = null;
   }
-  if (autoStopTimerId !== null) {
-    clearTimeout(autoStopTimerId);
-    autoStopTimerId = null;
-  }
+  partialInFlight = false;
   if (workletNode) {
     try {
       workletNode.port.onmessage = null;
@@ -507,13 +593,11 @@ async function startRecording() {
     workletNode.connect(silentGain);
     silentGain.connect(audioCtx.destination);
 
-    const rollingCapSec = targetDurationSec === 0 ? 120 : Math.max(targetDurationSec + 1, 8);
-    const partialWinSec = targetDurationSec === 0 ? 10 : 0;
     worker.postMessage({
       type: "START",
       sampleRate: audioCtx.sampleRate,
-      rollingMaxSec: rollingCapSec,
-      partialWindowSec: partialWinSec,
+      rollingMaxSec: ROLLING_MAX_SEC,
+      partialWindowSec,
     });
 
     meterHistory.fill(0);
@@ -544,27 +628,20 @@ async function startRecording() {
     recordStartMs = performance.now();
     setControlsDisabled(true);
     recordBtn.classList.add("is-recording");
-    stateLabelEl.textContent = targetDurationSec === 0 ? "連続モニター中" : "録音中";
+    stateLabelEl.textContent = "連続モニター中";
     stateLabelEl.classList.add("is-recording");
+    // A new session starts from a clean slate: drop the previous session's ranking.
+    renderEmptyResults("収音中… 2 秒ほどで候補が表示されます。");
     resultPhaseEl.textContent = "収音中...";
     resultPhaseEl.classList.remove("is-final");
     updateRecordButtonText();
 
     telemetryTextEl.textContent = `${(audioCtx.sampleRate / 1000).toFixed(1)} kHz → 22.05 kHz · ${trackCount}曲`;
 
-    // Trigger semi-realtime partial analysis every 1.2s while recording
-    partialTimerId = setInterval(() => {
-      if (isRecording) {
-        worker.postMessage({ type: "ANALYZE_PARTIAL" });
-      }
-    }, 1200);
-
-    // Auto-stop after target duration (in timed mode)
-    if (targetDurationSec > 0) {
-      autoStopTimerId = setTimeout(() => {
-        if (isRecording) stopRecording(true);
-      }, targetDurationSec * 1000);
-    }
+    // Semi-realtime partial analysis at the user-selected interval while recording
+    partialInFlight = false;
+    lastPartialSentMs = performance.now();
+    schedulePartial(partialIntervalMs);
 
     rafId = requestAnimationFrame(animateMeter);
   } catch (err) {
@@ -580,7 +657,7 @@ function stopRecording(runFinalAnalysis) {
 
   if (runFinalAnalysis) {
     isRecording = false;
-    stateLabelEl.textContent = targetDurationSec === 0 ? "全体で最終処理中…" : "処理中…";
+    stateLabelEl.textContent = "全体で最終処理中…";
     stateLabelEl.classList.remove("is-recording");
     stateLabelEl.classList.add("is-processing");
     recordBtn.disabled = true;
@@ -602,31 +679,147 @@ function stopRecording(runFinalAnalysis) {
   }
 }
 
+// --- Forward playback shortcuts to the page ---
+// Chrome moves keyboard focus into the side panel when it opens and on every click inside it,
+// and offers no API to hand focus back to the page. So the usual YouTube keys are mirrored
+// onto the page's main <video> (also works on Niconico and other HTML5 players). Access comes
+// from the activeTab grant of the toolbar-icon click, the same grant tab capture relies on.
+
+// Runs inside the page (serialized by chrome.scripting), so it must stay self-contained.
+function controlPageVideo(cmd, arg) {
+  let video = null;
+  let bestScore = -1;
+  for (const v of document.querySelectorAll("video")) {
+    const r = v.getBoundingClientRect();
+    const area = Math.max(0, r.width) * Math.max(0, r.height);
+    // Prefer the large, loaded, playing player over hover previews and thumbnails.
+    const score = area * (v.readyState > 0 ? 1 : 0.01) * (v.paused ? 1 : 2);
+    if (score > bestScore) {
+      bestScore = score;
+      video = v;
+    }
+  }
+  if (!video) return false;
+  const dur = video.duration;
+  const seekTo = (t) => {
+    video.currentTime = Math.min(Number.isFinite(dur) ? dur : Infinity, Math.max(0, t));
+  };
+  if (cmd === "toggle") {
+    if (video.paused || video.ended) video.play().catch(() => {});
+    else video.pause();
+  } else if (cmd === "seekBy") {
+    seekTo(video.currentTime + arg);
+  } else if (cmd === "seekFrac") {
+    if (Number.isFinite(dur)) seekTo(dur * arg);
+  } else if (cmd === "mute") {
+    video.muted = !video.muted;
+  } else if (cmd === "frame") {
+    if (video.paused) seekTo(video.currentTime + arg / 30);
+  }
+  return true;
+}
+
+// YouTube key map; toggles ignore key-repeat so holding a key can't flap play/pause.
+function pageKeyAction(key) {
+  const k = key.length === 1 ? key.toLowerCase() : key;
+  if (k.length === 1 && k >= "0" && k <= "9") return { cmd: "seekFrac", arg: Number(k) / 10, repeatable: false };
+  switch (k) {
+    case " ":
+    case "k":
+      return { cmd: "toggle", arg: 0, repeatable: false };
+    case "m":
+      return { cmd: "mute", arg: 0, repeatable: false };
+    case "j":
+      return { cmd: "seekBy", arg: -10, repeatable: true };
+    case "l":
+      return { cmd: "seekBy", arg: 10, repeatable: true };
+    case "ArrowLeft":
+      return { cmd: "seekBy", arg: -5, repeatable: true };
+    case "ArrowRight":
+      return { cmd: "seekBy", arg: 5, repeatable: true };
+    case "Home":
+      return { cmd: "seekFrac", arg: 0, repeatable: false };
+    case "End":
+      return { cmd: "seekFrac", arg: 1, repeatable: false };
+    case ",":
+      return { cmd: "frame", arg: -1, repeatable: true };
+    case ".":
+      return { cmd: "frame", arg: 1, repeatable: true };
+    default:
+      return null;
+  }
+}
+
+const FORWARD_HINT =
+  "キー操作を動画に送れませんでした。動画のタブでツールバーの RED ZONE アイコンを一度クリックしてから、もう一度押してください。";
+
+async function forwardToPage(cmd, arg) {
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab || typeof tab.id !== "number") return;
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: controlPageVideo,
+      args: [cmd, arg],
+    });
+    if (!feedbackMsgEl.hidden && feedbackMsgEl.textContent === FORWARD_HINT) hideFeedback();
+  } catch {
+    // No activeTab grant for this tab (panel opened without the icon, chrome:// page, ...)
+    showFeedback(FORWARD_HINT);
+  }
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+  // A control with keyboard focus keeps its native keys (Space/Enter activation, arrow scrolling).
+  if (document.activeElement && document.activeElement !== document.body) return;
+  const action = pageKeyAction(e.key);
+  if (!action) return;
+  e.preventDefault();
+  if (e.repeat && !action.repeatable) return;
+  forwardToPage(action.cmd, action.arg);
+});
+
+// Chromium focuses buttons on mouse click; drop that focus so the next key goes to the video.
+// Keyboard activation (detail === 0) keeps focus where keyboard users expect it.
+document.addEventListener("click", (e) => {
+  if (e.detail === 0) return;
+  const control = e.target instanceof Element ? e.target.closest("button, summary") : null;
+  if (control) control.blur();
+});
+
 // --- Event wiring ---
 for (const btn of sourceButtons) {
   btn.addEventListener("click", () => {
     if (isRecording) return;
     sourceMode = btn.dataset.source;
-    for (const b of sourceButtons) {
-      const active = b === btn;
-      b.classList.toggle("is-active", active);
-      b.setAttribute("aria-checked", String(active));
-    }
+    markActive(sourceButtons, btn);
     hideFeedback();
   });
 }
 
-for (const btn of durationButtons) {
+for (const btn of windowButtons) {
   btn.addEventListener("click", () => {
-    if (isRecording) return;
-    targetDurationSec = Number(btn.dataset.duration);
-    for (const b of durationButtons) {
-      const active = b === btn;
-      b.classList.toggle("is-active", active);
-      b.setAttribute("aria-checked", String(active));
+    partialWindowSec = Number(btn.dataset.window);
+    markActive(windowButtons, btn);
+    saveSettings();
+    if (isRecording) {
+      worker.postMessage({ type: "SET_PARTIAL_WINDOW", partialWindowSec });
+    } else {
+      updateTimerDisplay(0);
     }
-    updateTimerDisplay(0);
-    updateRecordButtonText();
+  });
+}
+
+for (const btn of intervalButtons) {
+  btn.addEventListener("click", () => {
+    partialIntervalMs = Number(btn.dataset.interval);
+    markActive(intervalButtons, btn);
+    saveSettings();
+    // Apply right away instead of waiting out the previous (possibly longer) interval.
+    if (isRecording && !partialInFlight) {
+      schedulePartial(partialIntervalMs - (performance.now() - lastPartialSentMs));
+    }
   });
 }
 
@@ -639,5 +832,6 @@ recordBtn.addEventListener("click", () => {
 });
 
 // Initial paint
+loadSettings();
 updateTimerDisplay(0);
 drawMeter(false);
