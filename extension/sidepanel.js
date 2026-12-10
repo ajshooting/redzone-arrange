@@ -138,7 +138,8 @@ worker.onmessage = (event) => {
     const winSec = msg.windowSec || 0;
     const modeLabel =
       winSec === 0 ? "全体推定" : msg.totalDurationSec > winSec + 0.2 ? `直近${winSec}s推定` : "連続推定中";
-    resultPhaseEl.textContent = `${modeLabel} (${msg.durationSec.toFixed(1)}s)`;
+    const lowConf = isLowConfidence(msg.top5);
+    resultPhaseEl.textContent = `${modeLabel}${lowConf ? "・低確度" : ""} (${msg.durationSec.toFixed(1)}s)`;
     resultPhaseEl.classList.remove("is-final");
     renderResults(msg.top5, false);
     updateTelemetry(msg);
@@ -167,12 +168,10 @@ worker.onmessage = (event) => {
       return;
     }
     hideFeedback();
-    const topConf = msg.top5 && msg.top5[0] ? msg.top5[0].confidence : 0;
     const prefix = "全体確定";
-    resultPhaseEl.textContent =
-      topConf < 22
-        ? `${prefix}・低確度 (${msg.durationSec.toFixed(1)}s)`
-        : `${prefix} (${msg.durationSec.toFixed(1)}s)`;
+    resultPhaseEl.textContent = isLowConfidence(msg.top5)
+      ? `${prefix}・低確度 (${msg.durationSec.toFixed(1)}s)`
+      : `${prefix} (${msg.durationSec.toFixed(1)}s)`;
     resultPhaseEl.classList.add("is-final");
     renderResults(msg.top5, true);
     updateTelemetry(msg);
@@ -315,7 +314,16 @@ function updateTelemetry(msg) {
   telemetryTextEl.textContent = `${inKhz} kHz → ${outKhz} kHz · ${trackCount}曲 · ${totalMs}ms`;
 }
 
+// Below this top-1 confidence the answer is right only ~1 time in 5 (measured on live windows),
+// so the ranking is shown without the top-1 emphasis.
+const LOW_CONFIDENCE = 22;
+
+function isLowConfidence(top5) {
+  return !top5 || !top5[0] || (top5[0].confidence || 0) < LOW_CONFIDENCE;
+}
+
 function renderEmptyResults(text) {
+  resultsListEl.classList.remove("is-uncertain");
   resultsListEl.textContent = "";
   const li = document.createElement("li");
   li.className = "empty-state";
@@ -329,6 +337,7 @@ function renderResults(top5, isFinal) {
     return;
   }
   resultsListEl.textContent = "";
+  resultsListEl.classList.toggle("is-uncertain", isLowConfidence(top5));
 
   top5.forEach((item, idx) => {
     const li = document.createElement("li");

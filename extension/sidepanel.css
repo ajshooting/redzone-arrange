@@ -444,6 +444,19 @@ body {
   background: var(--accent);
 }
 
+/* Low-confidence ranking: keep the list, drop the "this is the answer" emphasis */
+.results-list.is-uncertain .result-row.is-top1 {
+  border-left-color: var(--border);
+}
+
+.results-list.is-uncertain .result-row.is-top1 .result-rank {
+  color: var(--text-muted);
+}
+
+.results-list.is-uncertain .result-row.is-top1 .conf-bar-fill {
+  background: var(--text-muted);
+}
+
 /* Supported ZONE list */
 .zone-details {
   border-top: 1px solid var(--border);
