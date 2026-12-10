@@ -14,6 +14,8 @@ VERSION="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["ver
 OUT_FILE="${1:-${OUT_DIR}/redzone-arrange-extension-v${VERSION}.zip}"
 
 mkdir -p "$(dirname "${OUT_FILE}")"
+# Make the output path absolute: zip runs from inside extension/ below.
+OUT_FILE="$(cd "$(dirname "${OUT_FILE}")" && pwd)/$(basename "${OUT_FILE}")"
 rm -f "${OUT_FILE}"
 
 # Package contents of extension/ directly at ZIP root (required by Chrome Web Store)
