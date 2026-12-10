@@ -9,6 +9,9 @@ zone_sounds/*
 zone_sounds2/*
 ZONES_midi/*
 
+# ローカル専用ドキュメント（Git 管理外）
+docs/
+
 .DS_Store
 dist/
 
