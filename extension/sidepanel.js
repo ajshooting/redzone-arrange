@@ -806,7 +806,7 @@ document.addEventListener("keydown", (e) => {
 // Keyboard activation (detail === 0) keeps focus where keyboard users expect it.
 document.addEventListener("click", (e) => {
   if (e.detail === 0) return;
-  const control = e.target instanceof Element ? e.target.closest("button, summary") : null;
+  const control = e.target instanceof Element ? e.target.closest("button, summary, a") : null;
   if (control) control.blur();
 });
 
@@ -854,6 +854,7 @@ recordBtn.addEventListener("click", () => {
 });
 
 // Initial paint
+document.getElementById("changelogLink").textContent = `v${chrome.runtime.getManifest().version} · 更新履歴`;
 loadSettings();
 updateTimerDisplay(0);
 drawMeter(false);

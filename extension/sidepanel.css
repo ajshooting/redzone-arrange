@@ -527,6 +527,23 @@ body {
 .footer {
   border-top: 1px solid var(--border);
   padding-top: 8px;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.footer-link {
+  flex-shrink: 0;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  text-decoration: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.footer-link:hover {
+  color: var(--text);
+  text-decoration: underline;
 }
 
 .telemetry-text {

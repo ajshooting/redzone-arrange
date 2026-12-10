@@ -77,12 +77,25 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           ZIP_PATH="${{ steps.pkg.outputs.zip_path }}"
+          # Release notes = this version's section of CHANGELOG.md (commit list as a fallback)
+          NOTES_FILE="$(mktemp)"
+          bash scripts/changelog_notes.sh "${TAG}" > "${NOTES_FILE}"
+          if [[ -s "${NOTES_FILE}" ]]; then
+            printf '\n\n---\n更新履歴の全体: %s/%s/blob/main/CHANGELOG.md\n' "${GITHUB_SERVER_URL}" "${GITHUB_REPOSITORY}" >> "${NOTES_FILE}"
+            NOTES_ARGS=(--notes-file "${NOTES_FILE}")
+          else
+            echo "::warning::CHANGELOG.md に ${TAG} の節がないため、コミット一覧からリリースノートを作ります。"
+            NOTES_ARGS=(--generate-notes)
+          fi
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "${ZIP_PATH}" --clobber
+            if [[ -s "${NOTES_FILE}" ]]; then
+              gh release edit "${TAG}" --notes-file "${NOTES_FILE}"
+            fi
           else
             gh release create "${TAG}" "${ZIP_PATH}" \
               --title "RED ZONE Arrange Identifier ${TAG}" \
-              --generate-notes
+              "${NOTES_ARGS[@]}"
           fi
 
       - name: Check Chrome Web Store credentials
