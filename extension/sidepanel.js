@@ -47,6 +47,9 @@ let dbReady = false;
 let trackCount = 0;
 
 let isRecording = false;
+let captureTabId = null; // tab whose audio is captured ("tab" source only)
+let endWatchToken = 0; // identifies the current session's playback-end watcher
+let stoppedByMediaEnd = false;
 let mediaStream = null;
 let audioCtx = null;
 let sourceNode = null;
@@ -153,6 +156,10 @@ worker.onmessage = (event) => {
 
   if (msg.type === "FINAL_RESULT") {
     setIdleVisuals();
+    if (stoppedByMediaEnd) {
+      stateLabelEl.textContent = "再生終了で自動停止";
+      stoppedByMediaEnd = false;
+    }
     if (msg.silent) {
       showFeedback(msg.reason || "音声が検出されませんでした。");
       resultPhaseEl.textContent = "音声未検出";
@@ -447,15 +454,88 @@ function animateMeter() {
   rafId = requestAnimationFrame(animateMeter);
 }
 
-// Listen for activeTab grant notifications when the user clicks the toolbar icon on a tab
+// Listen for activeTab grant notifications when the user clicks the toolbar icon on a tab,
+// and for the playback-end signal from the watcher injected into the captured tab.
 chrome.runtime.onMessage.addListener((msg) => {
   if (msg && msg.type === "TAB_AUTHORIZED") {
     hideFeedback();
   }
+  if (msg && msg.type === "RZ_MEDIA_ENDED" && isRecording && msg.token === endWatchToken) {
+    stoppedByMediaEnd = true;
+    stopRecording(true);
+  }
 });
+
+// --- Auto-stop when the captured tab's video finishes ---
+// Runs inside the page (isolated world, which persists between injections). Media events
+// don't bubble, so one capturing listener on document sees every <video> on the page.
+function installPlaybackEndWatcher(token) {
+  if (globalThis.__rzEndWatcher) globalThis.__rzEndWatcher.dispose();
+  const isMainVideo = (v) => {
+    if (!(v instanceof HTMLVideoElement)) return false;
+    const r = v.getBoundingClientRect();
+    return r.width * r.height >= 200 * 112; // ignore hover previews & thumbnails
+  };
+  // YouTube ads play in the same element; their end must not stop the session.
+  const isAdPlaying = () => !!document.querySelector(".ad-showing, .ad-interrupting");
+  const fire = () => {
+    if (isAdPlaying()) return;
+    watcher.dispose();
+    chrome.runtime.sendMessage({ type: "RZ_MEDIA_ENDED", token }).catch(() => {});
+  };
+  const onEnded = (e) => {
+    if (isMainVideo(e.target)) fire();
+  };
+  // Some players pause on the last frame instead of reaching `ended`.
+  const onPause = (e) => {
+    const v = e.target;
+    if (isMainVideo(v) && Number.isFinite(v.duration) && v.duration - v.currentTime < 0.3) fire();
+  };
+  const watcher = {
+    dispose() {
+      document.removeEventListener("ended", onEnded, true);
+      document.removeEventListener("pause", onPause, true);
+      if (globalThis.__rzEndWatcher === watcher) globalThis.__rzEndWatcher = null;
+    },
+  };
+  document.addEventListener("ended", onEnded, true);
+  document.addEventListener("pause", onPause, true);
+  globalThis.__rzEndWatcher = watcher;
+  return true;
+}
+
+function removePlaybackEndWatcher() {
+  if (globalThis.__rzEndWatcher) globalThis.__rzEndWatcher.dispose();
+}
+
+async function startPlaybackEndWatch(tabId) {
+  const token = ++endWatchToken;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      func: installPlaybackEndWatcher,
+      args: [token],
+    });
+    // The session may have ended while injecting: don't leave the listener behind.
+    if (token !== endWatchToken) {
+      await chrome.scripting.executeScript({ target: { tabId }, func: removePlaybackEndWatcher });
+    }
+  } catch {
+    // Not scriptable (no grant): monitoring still works, it just won't auto-stop.
+  }
+}
+
+function stopPlaybackEndWatch() {
+  endWatchToken++; // invalidates any late signal from the old watcher
+  if (captureTabId === null) return;
+  chrome.scripting
+    .executeScript({ target: { tabId: captureTabId }, func: removePlaybackEndWatcher })
+    .catch(() => {});
+}
 
 // --- Audio acquisition & lifecycle ---
 async function acquireStream() {
+  captureTabId = null;
   if (sourceMode === "mic") {
     return navigator.mediaDevices.getUserMedia({
       audio: {
@@ -493,6 +573,7 @@ async function acquireStream() {
   if (!res || !res.ok) {
     throw new Error((res && res.error) || "タブ音声の取得に失敗しました。");
   }
+  captureTabId = typeof res.tabId === "number" ? res.tabId : null;
 
   return navigator.mediaDevices.getUserMedia({
     audio: {
@@ -533,6 +614,7 @@ function cleanupAudio() {
     partialTimerId = null;
   }
   partialInFlight = false;
+  stopPlaybackEndWatch();
   if (workletNode) {
     try {
       workletNode.port.onmessage = null;
@@ -642,6 +724,12 @@ async function startRecording() {
     partialInFlight = false;
     lastPartialSentMs = performance.now();
     schedulePartial(partialIntervalMs);
+
+    // Tab source: stop automatically when the video in that tab finishes playing.
+    stoppedByMediaEnd = false;
+    if (sourceMode === "tab" && captureTabId !== null) {
+      startPlaybackEndWatch(captureTabId);
+    }
 
     rafId = requestAnimationFrame(animateMeter);
   } catch (err) {

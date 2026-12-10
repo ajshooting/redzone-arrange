@@ -23,7 +23,7 @@
 - `sidePanel`: Chrome サイドパネルに判定 UI を表示するため。
 - `tabCapture`: ユーザーが開始操作を行った際に、再生中タブの音声ストリームを取得して楽曲判定を行うため。
 - `activeTab`: ツールバーの拡張機能アイコンをクリックした現在タブに対してのみ、`tabCapture` による音声取得と、下記の再生キー操作を許可するため。
-- `scripting`: サイドパネルにフォーカスがある間に押された再生ショートカットキー（`0`〜`9` のシーク、`K` / スペースの再生・一時停止、`J` / `L` / 矢印キーの早戻し・早送り、`M` のミュートなど）を、そのタブの動画プレーヤーに伝えるため。動画の再生位置・再生状態・ミュートを操作するだけで、ページの内容を読み取ったり送信したりすることはありません。
+- `scripting`: サイドパネルにフォーカスがある間に押された再生ショートカットキー（`0`〜`9` のシーク、`K` / スペースの再生・一時停止、`J` / `L` / 矢印キーの早戻し・早送り、`M` のミュートなど）を、そのタブの動画プレーヤーに伝えるため。また、タブ音声の計測中にそのタブの動画が再生を終えたことを検知し、計測を自動停止するため。動画の再生位置・再生状態・ミュートの操作と再生終了の検知だけを行い、ページの内容を読み取ったり送信したりすることはありません。
 
 ### 4. 第三者提供・解析ツール
 本拡張機能は、外部 API、広告 SDK、アクセス解析（Google Analytics 等）、およびリモートコード実行を一切使用していません。
@@ -50,7 +50,7 @@ The Extension accesses tab audio or microphone input **only** while the user act
 - `sidePanel`: Displays the identification interface in Chrome's side panel.
 - `tabCapture`: Captures audio from the active tab when explicitly started by the user.
 - `activeTab`: Grants temporary access to the clicked tab so `tabCapture` can capture its audio (and the playback keys below can reach it) without requesting broad host permissions.
-- `scripting`: Forwards playback shortcut keys pressed while the side panel has focus (`0`–`9` seek, `K` / Space play-pause, `J` / `L` / arrow keys rewind/forward, `M` mute, etc.) to the video player in that tab. It only changes the video's position, play state and mute; it never reads or transmits page content.
+- `scripting`: Forwards playback shortcut keys pressed while the side panel has focus (`0`–`9` seek, `K` / Space play-pause, `J` / `L` / arrow keys rewind/forward, `M` mute, etc.) to the video player in that tab, and detects when that tab's video finishes playing so tab-audio monitoring stops automatically. It only changes the video's position, play state and mute and listens for playback end; it never reads or transmits page content.
 
 ### 4. Third-Party Services & Remote Code
 The Extension performs zero network requests, uses no third-party analytics/tracking SDKs, and loads no remote code.
