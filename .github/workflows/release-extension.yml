@@ -188,3 +188,26 @@ jobs:
             "https://chromewebstore.googleapis.com/v2/publishers/${PUBLISHER_ID}/items/${EXTENSION_ID}:publish")"
 
           echo "Publish response: ${PUBLISH_RESP}"
+
+      # The store goes live only after review, so the release notes start with its status.
+      # .github/workflows/cws-status.yml turns "審査待ち" into "反映済み" once the store serves it.
+      - name: Show the Chrome Web Store status on the GitHub Release
+        if: steps.cws_check.outputs.enabled == 'true' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PUBLISH_MODE: ${{ steps.meta.outputs.publish_mode }}
+        run: |
+          case "${PUBLISH_MODE}" in
+            draft)  bash scripts/cws_release_status.sh "${GITHUB_REF_NAME}" draft '📝 下書きとしてアップロード済み・未申請（{now}）' ;;
+            staged) bash scripts/cws_release_status.sh "${GITHUB_REF_NAME}" pending '⏳ 審査待ち・承認後に手動で公開（申請: {now}）' ;;
+            *)      bash scripts/cws_release_status.sh "${GITHUB_REF_NAME}" pending '⏳ 審査待ち（申請: {now}）' ;;
+          esac
+
+      - name: Show a failed Chrome Web Store upload on the GitHub Release
+        if: failure() && steps.cws_check.outputs.enabled == 'true' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 || exit 0
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          bash scripts/cws_release_status.sh "${GITHUB_REF_NAME}" failed "❌ アップロードに失敗しました（[ログ](${RUN_URL})・{now}）"

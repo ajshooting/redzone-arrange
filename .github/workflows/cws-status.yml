@@ -1,0 +1,104 @@
+name: Chrome Web Store status
+
+# release-extension.yml writes "⏳ 審査待ち" at the top of a release's notes when it submits the
+# version to the Chrome Web Store. The store sends no notification when review ends, so this
+# asks the Chrome Web Store API (read-only) every hour and rewrites that line once the store
+# serves the version (or rejects it). Hourly runs with no release waiting end after one gh call.
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cws-status
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Find releases waiting for the store
+        id: waiting
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          WAITING=""
+          for TAG in $(gh release list --limit 10 --json tagName -q '.[].tagName'); do
+            STATE="$(gh release view "${TAG}" --json body -q .body \
+              | sed -nE 's/^<!-- cws-status:(pending|draft|staged) -->.*/\1/p' | head -n1)"
+            if [[ -n "${STATE}" ]]; then
+              WAITING="${WAITING} ${TAG}:${STATE}"
+            fi
+          done
+          WAITING="${WAITING# }"
+          echo "releases=${WAITING}" >> "$GITHUB_OUTPUT"
+          echo "Waiting for the store: ${WAITING:-(none)}"
+
+      - name: Checkout repository
+        if: steps.waiting.outputs.releases != ''
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (Chrome Web Store API v2, read-only)
+        if: steps.waiting.outputs.releases != ''
+        id: gcp_auth
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.CWS_SERVICE_ACCOUNT_JSON }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/chromewebstore.readonly
+          create_credentials_file: false
+
+      - name: Update the status line of each waiting release
+        if: steps.waiting.outputs.releases != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACCESS_TOKEN: ${{ steps.gcp_auth.outputs.access_token }}
+          PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
+          EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
+          RELEASES: ${{ steps.waiting.outputs.releases }}
+        run: |
+          set -euo pipefail
+          STATUS="$(curl -sS -f -X GET \
+            -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+            "https://chromewebstore.googleapis.com/v2/publishers/${PUBLISHER_ID}/items/${EXTENSION_ID}:fetchStatus")"
+          echo "fetchStatus: ${STATUS}"
+
+          # Newest version the store serves, and the version under review (if any)
+          PUB_VER="$(jq -r '.publishedItemRevisionStatus.distributionChannels[]?.crxVersion // empty' <<<"${STATUS}" | sort -V | tail -n1)"
+          PUB_PCT="$(jq -r '[.publishedItemRevisionStatus.distributionChannels[]?.deployPercentage // 100] | max // 100' <<<"${STATUS}")"
+          SUB_VER="$(jq -r '.submittedItemRevisionStatus.distributionChannels[]?.crxVersion // empty' <<<"${STATUS}" | sort -V | tail -n1)"
+          SUB_STATE="$(jq -r '.submittedItemRevisionStatus.state // empty' <<<"${STATUS}")"
+          if [[ "$(jq -r '.takenDown // false' <<<"${STATUS}")" == "true" ]]; then
+            echo "::warning::The item is taken down on the Chrome Web Store. Check the developer dashboard."
+          fi
+
+          version_ge() { [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1)" == "$1" ]]; }
+
+          for ENTRY in ${RELEASES}; do
+            TAG="${ENTRY%%:*}"
+            STATE="${ENTRY#*:}"
+            VER="${TAG#v}"
+            if [[ -n "${PUB_VER}" ]] && version_ge "${PUB_VER}" "${VER}"; then
+              NOTE=""
+              if [[ "${PUB_VER}" != "${VER}" ]]; then NOTE="・ストアは v${PUB_VER}"; fi
+              if [[ "${PUB_PCT}" -lt 100 ]]; then NOTE="${NOTE}・段階公開 ${PUB_PCT}%"; fi
+              bash scripts/cws_release_status.sh "${TAG}" published "✅ 反映済み（確認: {now}${NOTE}）"
+            elif [[ "${SUB_VER}" == "${VER}" ]]; then
+              case "${SUB_STATE}" in
+                REJECTED)  bash scripts/cws_release_status.sh "${TAG}" rejected '❌ 審査で却下されました（確認: {now}）' ;;
+                CANCELLED) bash scripts/cws_release_status.sh "${TAG}" cancelled '⚪ 申請は取り消されました（確認: {now}）' ;;
+                STAGED)
+                  if [[ "${STATE}" != "staged" ]]; then
+                    bash scripts/cws_release_status.sh "${TAG}" staged '☑️ 審査通過・公開待ち（確認: {now}）'
+                  fi
+                  ;;
+                *) echo "${TAG}: still ${SUB_STATE:-waiting}" ;;
+              esac
+            else
+              echo "${TAG}: not in the store yet (published=${PUB_VER:-none}, submitted=${SUB_VER:-none} ${SUB_STATE})"
+            fi
+          done
