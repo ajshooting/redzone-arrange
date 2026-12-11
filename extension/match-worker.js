@@ -10,6 +10,8 @@
 import {
   DEFAULT_CONFIG,
   clearSessionCaches,
+  evalLiveDtwShardWindows,
+  evalLiveShardWindows,
   evalPartialShard,
   evalStage1aShard,
   evalStage1bRefineShard,
@@ -23,8 +25,9 @@ let shardDb = null;
 let penJoint = null;
 let penMc = null;
 
-// Transient per-ANALYZE_FINAL state (released on CLEAR_SESSION)
+// Transient per-ANALYZE_FINAL / per-PARTIAL_LIVE state (released on CLEAR_SESSION)
 let activeFeat = null;
+let activeLiveFeat = null;
 let stage1aCtx = null;
 let detailsByIdx = null;
 
@@ -39,6 +42,7 @@ self.onmessage = (event) => {
       penJoint = msg.penJoint;
       penMc = msg.penMc;
       activeFeat = null;
+      activeLiveFeat = null;
       stage1aCtx = null;
       detailsByIdx = null;
       self.postMessage({ reqId, ok: true, count: shardDb.tracks.length });
@@ -50,6 +54,36 @@ self.onmessage = (event) => {
       const rate = typeof msg.rate === "number" ? msg.rate : null;
       const items = evalPartialShard(msg.feat, shardDb.tracks, penJoint, penMc, DEFAULT_CONFIG, rate);
       self.postMessage({ reqId, ok: true, items });
+      return;
+    }
+
+    if (msg.type === "PARTIAL_LIVE_SHARD") {
+      if (!shardDb) throw new Error("Shard worker not initialized");
+      activeLiveFeat = msg.feat;
+      const rate = typeof msg.rate === "number" ? msg.rate : null;
+      const itemsPerWindow = evalLiveShardWindows(
+        activeLiveFeat,
+        shardDb.tracks,
+        penJoint,
+        penMc,
+        DEFAULT_CONFIG,
+        rate,
+        msg.ranges || null
+      );
+      self.postMessage({ reqId, ok: true, itemsPerWindow });
+      return;
+    }
+
+    if (msg.type === "PARTIAL_LIVE_DTW_SHARD") {
+      if (!shardDb || !activeLiveFeat) throw new Error("Live shard state missing");
+      const dtwPerWindow = evalLiveDtwShardWindows(
+        activeLiveFeat,
+        shardDb.tracks,
+        msg.shortlistsPerWin,
+        DEFAULT_CONFIG,
+        msg.ranges || null
+      );
+      self.postMessage({ reqId, ok: true, dtwPerWindow });
       return;
     }
 
@@ -115,6 +149,7 @@ self.onmessage = (event) => {
 
     if (msg.type === "CLEAR_SESSION") {
       activeFeat = null;
+      activeLiveFeat = null;
       stage1aCtx = null;
       detailsByIdx = null;
       if (shardDb) clearSessionCaches(shardDb);

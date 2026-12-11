@@ -12,7 +12,9 @@ import {
   StreamingAudioExtractor,
   TARGET_SR,
   extractAudioFeaturesJS,
+  fftSmooth,
   filterTopKChroma,
+  nextSmoothFft,
   normalizeFramewise,
   resampleToTarget,
 } from "../extension/dsp.js";
@@ -20,10 +22,13 @@ import {
   DEFAULT_CONFIG,
   applyPiecewiseShift,
   clearSessionCaches,
+  combineLiveSubWindows,
   compressShiftPath,
   computeHubnessPenalties,
   createLiveSmoother,
   createLiveTempo,
+  evalLiveDtwShardWindows,
+  evalLiveShardWindows,
   evalPartialShard,
   liveSubWindowRanges,
   evalStage1aShard,
@@ -34,10 +39,12 @@ import {
   matchPartial,
   matchPartialLive,
   mergeFinalShards,
+  mergeLiveWindowWithDtw,
   mergePartialShards,
   mergeStage1AndSelectShortlist,
   parseFingerprints,
   parseFingerprintsHeader,
+  selectLiveDtwShortlist,
   selectStage1RefineTargets,
   shouldUseMultiWindow,
   subseqDtwScore,
@@ -487,4 +494,142 @@ log("PASS: StreamingAudioExtractor exact batch parity, non-destructive partial s
   }
   for (const sdb of shardDbs) clearSessionCaches(sdb);
   log("PASS: 4-shard parallel API bit-exact parity (all 52 ranks, shifts, paths & scores identical)");
+}
+
+// 10. Smooth PFA FFT exactness (N = 288, 320, 384, 576, 640, 768) vs direct DFT & round-trip
+{
+  let s = 424242;
+  const rnd = () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return (s / 4294967296) * 2.0 - 1.0;
+  };
+  assert(nextSmoothFft(280) === 288 && nextSmoothFft(300) === 320 && nextSmoothFft(540) === 576, "nextSmoothFft mismatch");
+  for (const N of [288, 320, 384, 576, 640, 768]) {
+    const inRe = new Float64Array(N);
+    const inIm = new Float64Array(N);
+    for (let i = 0; i < N; i++) {
+      inRe[i] = rnd();
+      inIm[i] = rnd();
+    }
+    const re = inRe.slice();
+    const im = inIm.slice();
+    fftSmooth(re, im, false);
+    // Spot-check 5 arbitrary bins against exact O(N) direct DFT formula
+    for (const k of [0, 1, 7, N >> 1, N - 3]) {
+      let dr = 0.0;
+      let di = 0.0;
+      const step = (-2.0 * Math.PI * k) / N;
+      for (let n = 0; n < N; n++) {
+        const ang = step * n;
+        const c = Math.cos(ang);
+        const sn = Math.sin(ang);
+        dr += inRe[n] * c - inIm[n] * sn;
+        di += inRe[n] * sn + inIm[n] * c;
+      }
+      const err = Math.hypot(re[k] - dr, im[k] - di);
+      assert(err < 1e-10, `fftSmooth(N=${N}) DFT bin ${k} err=${err}`);
+    }
+    fftSmooth(re, im, true);
+    let rtErr = 0.0;
+    for (let i = 0; i < N; i++) {
+      const e = Math.hypot(re[i] - inRe[i], im[i] - inIm[i]);
+      if (e > rtErr) rtErr = e;
+    }
+    assert(rtErr < 1e-12, `fftSmooth(N=${N}) round-trip err=${rtErr}`);
+  }
+  log("PASS: Smooth PFA FFT (288/320/384/576/640/768) exact DFT & round-trip < 1e-12");
+}
+
+// 11. 4-shard live pipeline (unit cache + sub-window cache + Stage 1.5 Banded Circular DTW) bit-exact parity
+{
+  const { header: shardHeader } = parseFingerprintsHeader(fpBuf);
+  const metaList = shardHeader.tracks.map((m) => ({
+    name: m.name,
+    filename: m.filename,
+    frames: m.frames,
+    arpOverlap: m.arpOverlap || 0,
+  }));
+  const W = 4;
+  const shardDbs = Array.from({ length: W }, (_, w) => {
+    const idxs = [];
+    for (let i = 0; i < metaList.length; i++) if (i % W === w) idxs.push(i);
+    return parseFingerprints(fpBuf, idxs);
+  });
+
+  // Synthesize a 22s streaming-like feature timeline with startFrame & stableEndFrame across 2 consecutive ticks
+  const totalF = Math.round(22 * POOLED_FPS); // ~474 frames
+  const mkTimelineFeat = (startF, lenF, stableEnd) => {
+    const aAll = new Float32Array(12 * lenF);
+    const aMel = new Float32Array(12 * lenF);
+    const aCon = new Float32Array(12 * lenF);
+    const aDtw = new Float32Array(12 * lenF);
+    for (let t = 0; t < lenF; t++) {
+      const gt = startF + t;
+      const ft = gt % target.frames;
+      const sh = gt < 250 ? 2 : 5;
+      const r = ((sh % 12) + 12) % 12;
+      for (let p = 0; p < 12; p++) {
+        const sp = (p - r + 12) % 12;
+        const dst = p * lenF + t;
+        const src = sp * target.frames + ft;
+        aAll[dst] = target.weighted[src];
+        aMel[dst] = target.melody[src];
+        aCon[dst] = target.contrast[src];
+        aDtw[dst] = target.weighted[src];
+      }
+    }
+    return {
+      allCorr: normalizeFramewise(aAll, lenF),
+      melodyCorr: normalizeFramewise(aMel, lenF),
+      melodyContrast: normalizeFramewise(aCon, lenF),
+      dtwChroma: normalizeFramewise(filterTopKChroma(aDtw, lenF, 3), lenF),
+      frames: lenF,
+      durationSec: lenF / POOLED_FPS,
+      startFrame: startF,
+      stableEndFrame: stableEnd,
+    };
+  };
+
+  const win20 = Math.round(20 * POOLED_FPS); // 431 frames -> 3 x 10s sub-windows
+  const ticks = [
+    mkTimelineFeat(0, win20, win20 - 8),
+    mkTimelineFeat(22, win20, 22 + win20 - 8), // +1s advance: exercises liveUnitCache, liveWinCache & liveDtwCache hits
+  ];
+  assert(totalF >= 22 + win20, "timeline length check");
+
+  for (let ti = 0; ti < ticks.length; ti++) {
+    const feat = ticks[ti];
+    const single = matchPartialLive(feat, db, DEFAULT_CONFIG, null, 20 + ti);
+    const ranges = liveSubWindowRanges(feat.frames, DEFAULT_CONFIG);
+    assert(ranges && ranges.length === 3, `expected 3 sub-windows on 20s tick ${ti}`);
+    const perWinByShard = shardDbs.map((sdb) =>
+      evalLiveShardWindows(feat, sdb.tracks, penJoint, penMc, DEFAULT_CONFIG, null, ranges)
+    );
+    const s1States = ranges.map((_, w) =>
+      selectLiveDtwShortlist(metaList, perWinByShard.map((r) => r[w]), DEFAULT_CONFIG)
+    );
+    const shortlistsPerWin = s1States.map((s) => s.shortlist);
+    const dtwByShard = shardDbs.map((sdb) =>
+      evalLiveDtwShardWindows(feat, sdb.tracks, shortlistsPerWin, DEFAULT_CONFIG, ranges)
+    );
+    const lists = s1States.map((s, w) =>
+      mergeLiveWindowWithDtw(metaList, s, dtwByShard.map((r) => r[w]), DEFAULT_CONFIG)
+    );
+    const sharded = combineLiveSubWindows(lists);
+
+    assert(single[0].name === target.name, `live 20s tick ${ti} expected ${target.name}, got ${single[0].name}`);
+    for (let i = 0; i < single.length; i++) {
+      assert(
+        single[i].name === sharded[i].name &&
+          single[i].shift === sharded[i].shift &&
+          single[i].confidence === sharded[i].confidence &&
+          Math.abs(single[i].score - sharded[i].score) < 1e-12 &&
+          Math.abs(single[i].evidence - sharded[i].evidence) < 1e-12,
+        `4-shard live parity mismatch at tick ${ti} rank ${i}`
+      );
+    }
+  }
+  clearSessionCaches(db);
+  for (const sdb of shardDbs) clearSessionCaches(sdb);
+  log("PASS: 4-shard live pipeline (unit/window/DTW cache + Banded Circular DTW) bit-exact parity");
 }

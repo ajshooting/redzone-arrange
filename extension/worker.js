@@ -26,10 +26,11 @@ import {
   matchFinal,
   matchPartialLive,
   mergeFinalShards,
-  mergePartialShards,
+  mergeLiveWindowWithDtw,
   mergeStage1AndSelectShortlist,
   parseFingerprints,
   parseFingerprintsHeader,
+  selectLiveDtwShortlist,
   selectStage1RefineTargets,
   shouldUseMultiWindow,
   sliceLiveWindow,
@@ -177,17 +178,49 @@ async function runMatchPartial(feat, tSec) {
   const tracking = liveTempoEnabled(DEFAULT_CONFIG);
   // Long live windows are judged as ~10 s sub-windows (see liveSubWindowRanges in matcher.js).
   const ranges = liveSubWindowRanges(feat.frames, DEFAULT_CONFIG);
-  const newestFeat = ranges ? sliceLiveWindow(feat, ranges[0][0], ranges[0][1]) : feat;
+  const lightFeat = lightLiveFeat(feat);
   const scoreAt = async (rate) => {
-    const lists = [await runMatchPartialWindow(newestFeat, rate)];
-    if (ranges) {
-      for (const [s, e] of ranges.slice(1)) lists.push(await runMatchPartialWindow(sliceLiveWindow(feat, s, e), rate));
+    const replies = await Promise.all(
+      pool.map((entry) => sendWorkerReq(entry, { type: "PARTIAL_LIVE_SHARD", feat: lightFeat, rate, ranges }))
+    );
+    const nWin = ranges ? ranges.length : 1;
+    const s1States = new Array(nWin);
+    const shortlistsPerWin = new Array(nWin);
+    let anyShortlist = false;
+    for (let w = 0; w < nWin; w++) {
+      const s1 = selectLiveDtwShortlist(
+        tracksMeta,
+        replies.map((r) => r.itemsPerWindow[w]),
+        DEFAULT_CONFIG
+      );
+      s1States[w] = s1;
+      shortlistsPerWin[w] = s1.shortlist;
+      if (s1.shortlist.length > 0) anyShortlist = true;
+    }
+    let dtwReplies = null;
+    if (anyShortlist && lightFeat.dtwChroma) {
+      dtwReplies = await Promise.all(
+        pool.map((entry) =>
+          sendWorkerReq(entry, { type: "PARTIAL_LIVE_DTW_SHARD", shortlistsPerWin, ranges })
+        )
+      );
+    }
+    const lists = new Array(nWin);
+    for (let w = 0; w < nWin; w++) {
+      lists[w] = mergeLiveWindowWithDtw(
+        tracksMeta,
+        s1States[w],
+        dtwReplies ? dtwReplies.map((r) => r.dtwPerWindow[w]) : null,
+        DEFAULT_CONFIG
+      );
     }
     return { newest: lists[0], ranked: ranges ? combineLiveSubWindows(lists) : lists[0] };
   };
   const rate = tracking ? liveTempo.rate : null;
   let res = await scoreAt(rate);
-  if (tracking && liveTempo.shouldProbe(tSec)) {
+  const topConf = res.newest[0]?.confidence ?? 0;
+  if (tracking && liveTempo.shouldProbe(tSec, topConf)) {
+    const newestFeat = ranges ? sliceLiveWindow(feat, ranges[0][0], ranges[0][1]) : feat;
     // A tempo switch re-scores this update right away at the new rate.
     if ((await updateLiveTempo(newestFeat, res.newest, tSec)) !== rate) res = await scoreAt(liveTempo.rate);
   }
@@ -199,8 +232,11 @@ function lightLiveFeat(feat) {
     allCorr: feat.allCorr,
     melodyCorr: feat.melodyCorr,
     melodyContrast: feat.melodyContrast,
+    dtwChroma: feat.dtwChroma,
     frames: feat.frames,
     durationSec: feat.durationSec,
+    startFrame: feat.startFrame,
+    stableEndFrame: feat.stableEndFrame,
   };
 }
 
@@ -222,18 +258,6 @@ async function updateLiveTempo(feat, newestRanked, tSec) {
     for (const p of r.tops) tops.set(p.rate, Math.max(tops.has(p.rate) ? tops.get(p.rate) : -Infinity, p.top));
   }
   return liveTempo.update(tSec, tops);
-}
-
-async function runMatchPartialWindow(feat, rate) {
-  const lightFeat = lightLiveFeat(feat);
-  const replies = await Promise.all(
-    pool.map((entry) => sendWorkerReq(entry, { type: "PARTIAL_SHARD", feat: lightFeat, rate }))
-  );
-  return mergePartialShards(
-    tracksMeta,
-    replies.map((r) => r.items),
-    DEFAULT_CONFIG
-  );
 }
 
 async function runMatchFinal(feat, onProgress) {

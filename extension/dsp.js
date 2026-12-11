@@ -69,6 +69,90 @@ export function nextPow2(n) {
   return p;
 }
 
+// Smooth sizes of the form 2^k or M * 2^k (M in {3, 5, 9}, gcd(M, 2^k)=1) for zero-twiddle PFA FFT.
+const SMOOTH_FFT_SIZES = [
+  16, 32, 48, 64, 80, 96, 128, 144, 160, 192, 256, 288, 320, 384, 512, 576, 640, 768, 1024, 1152,
+  1280, 1536, 2048, 2304, 2560, 3072, 4096,
+];
+
+export function nextSmoothFft(n) {
+  for (let i = 0; i < SMOOTH_FFT_SIZES.length; i++) {
+    if (SMOOTH_FFT_SIZES[i] >= n) return SMOOTH_FFT_SIZES[i];
+  }
+  return nextPow2(n);
+}
+
+const PFA_SQRT3_2 = 0.86602540378443864676;
+const PFA_C5_1 = Math.cos((2.0 * Math.PI) / 5.0);
+const PFA_S5_1 = Math.sin((2.0 * Math.PI) / 5.0);
+const PFA_C5_2 = Math.cos((4.0 * Math.PI) / 5.0);
+const PFA_S5_2 = Math.sin((4.0 * Math.PI) / 5.0);
+const PFA_C9_1 = Math.cos((2.0 * Math.PI) / 9.0);
+const PFA_S9_1 = Math.sin((2.0 * Math.PI) / 9.0);
+const PFA_C9_2 = Math.cos((4.0 * Math.PI) / 9.0);
+const PFA_S9_2 = Math.sin((4.0 * Math.PI) / 9.0);
+const PFA_C9_4 = Math.cos((8.0 * Math.PI) / 9.0);
+const PFA_S9_4 = Math.sin((8.0 * Math.PI) / 9.0);
+
+const pfaPlanCache = new Map();
+
+function modInvInt(a, m) {
+  a = ((a % m) + m) % m;
+  for (let x = 1; x < m; x++) {
+    if ((a * x) % m === 1) return x;
+  }
+  throw new Error(`No modular inverse for ${a} mod ${m}`);
+}
+
+/**
+ * Factor N = M * P where P = 2^k and M in {1, 3, 5, 9}, building a cached zero-twiddle PFA plan
+ * whose gather table fuses bit-reversal for the inner P-point Radix-4/2 FFT.
+ */
+export function getPfaPlan(n) {
+  if ((n & (n - 1)) === 0) return null; // pure power-of-2 uses fftRadix2 directly
+  let plan = pfaPlanCache.get(n);
+  if (plan) return plan;
+
+  let P = 1;
+  while ((n & (P << 1) - 1) === 0) P <<= 1;
+  const M = n / P;
+  if (M !== 3 && M !== 5 && M !== 9) {
+    throw new Error(`Unsupported smooth FFT size: ${n} (M=${M}, P=${P})`);
+  }
+
+  const { bitRev } = getTwiddles(P);
+  const invP = modInvInt(P, M);
+  const invM = modInvInt(M, P);
+
+  // Fused input gather map: sub[m][p] reads input[inBitRevMap[m * P + p]],
+  // already in bit-reversed order for the P-point FFT!
+  const inBitRevMap = new Int32Array(n);
+  for (let m = 0; m < M; m++) {
+    const base = m * P;
+    for (let p = 0; p < P; p++) {
+      inBitRevMap[base + p] = (P * m + M * bitRev[p]) % n;
+    }
+  }
+
+  // Output scatter map: [k2 * M + k1] -> output index in 0..N-1
+  const outMap = new Int32Array(n);
+  for (let k2 = 0; k2 < P; k2++) {
+    const base = k2 * M;
+    for (let k1 = 0; k1 < M; k1++) {
+      outMap[base + k1] = (P * invP * k1 + M * invM * k2) % n;
+    }
+  }
+
+  const bufRe = new Float64Array(n);
+  const bufIm = new Float64Array(n);
+  const subRe = Array.from({ length: M }, (_, m) => bufRe.subarray(m * P, (m + 1) * P));
+  const subIm = Array.from({ length: M }, (_, m) => bufIm.subarray(m * P, (m + 1) * P));
+
+  plan = { M, P, N: n, inBitRevMap, outMap, bufRe, bufIm, subRe, subIm };
+  pfaPlanCache.set(n, plan);
+  return plan;
+}
+
 /**
  * In-place iterative mixed Radix-4 / Radix-2 Cooley-Tukey FFT / IFFT.
  * Uses multiplication-free initial stages (len=2 or len=4) followed by Radix-4
@@ -82,7 +166,7 @@ export function fftRadix2(re, im, inverse = false, skipInverseScale = false) {
   const n = re.length;
   if (n <= 1) return;
 
-  const { cos, sin, bitRev, bits } = getTwiddles(n);
+  const { bitRev } = getTwiddles(n);
 
   // Bit-reversal permutation
   for (let i = 0; i < n; i++) {
@@ -96,6 +180,18 @@ export function fftRadix2(re, im, inverse = false, skipInverseScale = false) {
       im[j] = ti;
     }
   }
+
+  fftRadix2NoBitRev(re, im, inverse, skipInverseScale);
+}
+
+/**
+ * In-place Radix-4 / Radix-2 FFT assuming input is already bit-reversed.
+ */
+export function fftRadix2NoBitRev(re, im, inverse = false, skipInverseScale = false) {
+  const n = re.length;
+  if (n <= 1) return;
+
+  const { cos, sin, bits } = getTwiddles(n);
 
   let quarter;
   if ((bits & 1) === 1) {
@@ -309,6 +405,162 @@ export function fftRadix2(re, im, inverse = false, skipInverseScale = false) {
       }
     }
   }
+}
+
+/**
+ * Execute the second stage of a PFA FFT (inner P-point FFTs already gathered in plan.subRe/subIm
+ * in bit-reversed order) and scatter results into `re, im`.
+ */
+export function fftPfaFromPreGathered(re, im, plan, inverse = false, skipInverseScale = false) {
+  const { M, P, N, outMap, bufRe, bufIm, subRe, subIm } = plan;
+
+  for (let m = 0; m < M; m++) {
+    fftRadix2NoBitRev(subRe[m], subIm[m], inverse, true);
+  }
+
+  const sgn = inverse ? 1.0 : -1.0;
+  if (M === 3) {
+    const sq = sgn * PFA_SQRT3_2;
+    const p1 = P;
+    const p2 = P * 2;
+    for (let k2 = 0; k2 < P; k2++) {
+      const x0r = bufRe[k2], x0i = bufIm[k2];
+      const x1r = bufRe[p1 + k2], x1i = bufIm[p1 + k2];
+      const x2r = bufRe[p2 + k2], x2i = bufIm[p2 + k2];
+      const t1r = x1r + x2r, t1i = x1i + x2i;
+      const t2r = x1r - x2r, t2i = x1i - x2i;
+      const mr = x0r - 0.5 * t1r, mi = x0i - 0.5 * t1i;
+      const o = k2 * 3;
+      let idx = outMap[o];
+      re[idx] = x0r + t1r; im[idx] = x0i + t1i;
+      idx = outMap[o + 1];
+      re[idx] = mr - sq * t2i; im[idx] = mi + sq * t2r;
+      idx = outMap[o + 2];
+      re[idx] = mr + sq * t2i; im[idx] = mi - sq * t2r;
+    }
+  } else if (M === 5) {
+    const s1 = sgn * PFA_S5_1;
+    const s2 = sgn * PFA_S5_2;
+    const p1 = P, p2 = P * 2, p3 = P * 3, p4 = P * 4;
+    for (let k2 = 0; k2 < P; k2++) {
+      const x0r = bufRe[k2], x0i = bufIm[k2];
+      const x1r = bufRe[p1 + k2], x1i = bufIm[p1 + k2];
+      const x2r = bufRe[p2 + k2], x2i = bufIm[p2 + k2];
+      const x3r = bufRe[p3 + k2], x3i = bufIm[p3 + k2];
+      const x4r = bufRe[p4 + k2], x4i = bufIm[p4 + k2];
+
+      const t1r = x1r + x4r, t1i = x1i + x4i;
+      const t2r = x2r + x3r, t2i = x2i + x3i;
+      const t3r = x1r - x4r, t3i = x1i - x4i;
+      const t4r = x2r - x3r, t4i = x2i - x3i;
+
+      const o = k2 * 5;
+      let idx = outMap[o];
+      re[idx] = x0r + t1r + t2r;
+      im[idx] = x0i + t1i + t2i;
+
+      const m1r = x0r + PFA_C5_1 * t1r + PFA_C5_2 * t2r;
+      const m1i = x0i + PFA_C5_1 * t1i + PFA_C5_2 * t2i;
+      const n1r = s1 * t3r + s2 * t4r;
+      const n1i = s1 * t3i + s2 * t4i;
+
+      const m2r = x0r + PFA_C5_2 * t1r + PFA_C5_1 * t2r;
+      const m2i = x0i + PFA_C5_2 * t1i + PFA_C5_1 * t2i;
+      const n2r = s2 * t3r - s1 * t4r;
+      const n2i = s2 * t3i - s1 * t4i;
+
+      idx = outMap[o + 1]; re[idx] = m1r - n1i; im[idx] = m1i + n1r;
+      idx = outMap[o + 4]; re[idx] = m1r + n1i; im[idx] = m1i - n1r;
+      idx = outMap[o + 2]; re[idx] = m2r - n2i; im[idx] = m2i + n2r;
+      idx = outMap[o + 3]; re[idx] = m2r + n2i; im[idx] = m2i - n2r;
+    }
+  } else {
+    // M === 9 via 3x3 Cooley-Tukey
+    const sq = sgn * PFA_SQRT3_2;
+    const s1 = sgn * PFA_S9_1;
+    const s2 = sgn * PFA_S9_2;
+    const s4 = sgn * PFA_S9_4;
+    const p1 = P, p2 = P * 2, p3 = P * 3, p4 = P * 4, p5 = P * 5, p6 = P * 6, p7 = P * 7, p8 = P * 8;
+    for (let k2 = 0; k2 < P; k2++) {
+      let a0r = bufRe[k2], a0i = bufIm[k2];
+      let a1r = bufRe[p3 + k2], a1i = bufIm[p3 + k2];
+      let a2r = bufRe[p6 + k2], a2i = bufIm[p6 + k2];
+      let t1r = a1r + a2r, t1i = a1i + a2i, t2r = a1r - a2r, t2i = a1i - a2i;
+      const g00r = a0r + t1r, g00i = a0i + t1i;
+      let mr = a0r - 0.5 * t1r, mi = a0i - 0.5 * t1i;
+      const g01r = mr - sq * t2i, g01i = mi + sq * t2r;
+      const g02r = mr + sq * t2i, g02i = mi - sq * t2r;
+
+      a0r = bufRe[p1 + k2]; a0i = bufIm[p1 + k2];
+      a1r = bufRe[p4 + k2]; a1i = bufIm[p4 + k2];
+      a2r = bufRe[p7 + k2]; a2i = bufIm[p7 + k2];
+      t1r = a1r + a2r; t1i = a1i + a2i; t2r = a1r - a2r; t2i = a1i - a2i;
+      const g10r = a0r + t1r, g10i = a0i + t1i;
+      mr = a0r - 0.5 * t1r; mi = a0i - 0.5 * t1i;
+      const g11r = mr - sq * t2i, g11i = mi + sq * t2r;
+      const g12r = mr + sq * t2i, g12i = mi - sq * t2r;
+
+      a0r = bufRe[p2 + k2]; a0i = bufIm[p2 + k2];
+      a1r = bufRe[p5 + k2]; a1i = bufIm[p5 + k2];
+      a2r = bufRe[p8 + k2]; a2i = bufIm[p8 + k2];
+      t1r = a1r + a2r; t1i = a1i + a2i; t2r = a1r - a2r; t2i = a1i - a2i;
+      const g20r = a0r + t1r, g20i = a0i + t1i;
+      mr = a0r - 0.5 * t1r; mi = a0i - 0.5 * t1i;
+      const g21r = mr - sq * t2i, g21i = mi + sq * t2r;
+      const g22r = mr + sq * t2i, g22i = mi - sq * t2r;
+
+      const o = k2 * 9;
+      t1r = g10r + g20r; t1i = g10i + g20i; t2r = g10r - g20r; t2i = g10i - g20i;
+      let idx = outMap[o]; re[idx] = g00r + t1r; im[idx] = g00i + t1i;
+      mr = g00r - 0.5 * t1r; mi = g00i - 0.5 * t1i;
+      idx = outMap[o + 3]; re[idx] = mr - sq * t2i; im[idx] = mi + sq * t2r;
+      idx = outMap[o + 6]; re[idx] = mr + sq * t2i; im[idx] = mi - sq * t2r;
+
+      const u1r = g11r * PFA_C9_1 - g11i * s1, u1i = g11r * s1 + g11i * PFA_C9_1;
+      const u2r = g21r * PFA_C9_2 - g21i * s2, u2i = g21r * s2 + g21i * PFA_C9_2;
+      t1r = u1r + u2r; t1i = u1i + u2i; t2r = u1r - u2r; t2i = u1i - u2i;
+      idx = outMap[o + 1]; re[idx] = g01r + t1r; im[idx] = g01i + t1i;
+      mr = g01r - 0.5 * t1r; mi = g01i - 0.5 * t1i;
+      idx = outMap[o + 4]; re[idx] = mr - sq * t2i; im[idx] = mi + sq * t2r;
+      idx = outMap[o + 7]; re[idx] = mr + sq * t2i; im[idx] = mi - sq * t2r;
+
+      const v1r = g12r * PFA_C9_2 - g12i * s2, v1i = g12r * s2 + g12i * PFA_C9_2;
+      const v2r = g22r * PFA_C9_4 - g22i * s4, v2i = g22r * s4 + g22i * PFA_C9_4;
+      t1r = v1r + v2r; t1i = v1i + v2i; t2r = v1r - v2r; t2i = v1i - v2i;
+      idx = outMap[o + 2]; re[idx] = g02r + t1r; im[idx] = g02i + t1i;
+      mr = g02r - 0.5 * t1r; mi = g02i - 0.5 * t1i;
+      idx = outMap[o + 5]; re[idx] = mr - sq * t2i; im[idx] = mi + sq * t2r;
+      idx = outMap[o + 8]; re[idx] = mr + sq * t2i; im[idx] = mi - sq * t2r;
+    }
+  }
+
+  if (inverse && !skipInverseScale) {
+    const invN = 1.0 / N;
+    for (let i = 0; i < N; i++) {
+      re[i] *= invN;
+      im[i] *= invN;
+    }
+  }
+}
+
+/**
+ * In-place smooth FFT / IFFT supporting power-of-2 and M * 2^k (M in {3, 5, 9}) via zero-twiddle PFA.
+ */
+export function fftSmooth(re, im, inverse = false, skipInverseScale = false) {
+  const n = re.length;
+  if (n <= 1) return;
+  const plan = getPfaPlan(n);
+  if (!plan) {
+    fftRadix2(re, im, inverse, skipInverseScale);
+    return;
+  }
+  const { inBitRevMap, bufRe, bufIm } = plan;
+  for (let i = 0; i < n; i++) {
+    const idx = inBitRevMap[i];
+    bufRe[i] = re[idx];
+    bufIm[i] = im[idx];
+  }
+  fftPfaFromPreGathered(re, im, plan, inverse, skipInverseScale);
 }
 
 /**
@@ -529,19 +781,20 @@ function buildChromaFilterbank(minMidi, maxMidi, sr, nFft, applyPreemphasis) {
     const kStart = Math.max(1, Math.floor((fCenter - 2.6 * sigmaHz) / binHz));
     const kEnd = Math.min(numBins - 1, Math.ceil((fCenter + 2.6 * sigmaHz) / binHz));
 
-    let norm = 0.0;
+    let normSq = 0.0;
     const tmp = [];
     for (let k = kStart; k <= kEnd; k++) {
       const f = k * binHz;
       const z = (f - fCenter) / sigmaHz;
       const w = Math.exp(-0.5 * z * z);
       tmp.push([k, w]);
-      norm += w;
+      normSq += w * w;
     }
-    if (norm <= 1e-12) continue;
+    if (normSq <= 1e-12) continue;
+    const invNorm = 1.0 / Math.sqrt(normSq);
     for (let i = 0; i < tmp.length; i++) {
       const k = tmp[i][0];
-      let w = tmp[i][1] / norm;
+      let w = tmp[i][1] * invNorm;
       if (applyPreemphasis) {
         // Magnitude response of H(z) = 1 - 0.97 z^-1
         const omega = (2.0 * Math.PI * k) / nFft;
@@ -1031,6 +1284,32 @@ export function filterTopKChroma(chroma, nFrames, k = 3) {
 }
 
 /**
+ * Remove broadband DC chroma floor (`alpha * mean_p(x)`) per frame and L2-renormalize.
+ * Eliminates the flat spectral-floor bias toward high-L1 (dense-chord) MIDI templates
+ * without shifting the cosine-similarity scale or breaking frame-wise locality.
+ */
+function centerFloorChroma(chroma, nFrames, alpha = 0.75) {
+  const out = new Float32Array(12 * nFrames);
+  const scale = alpha / 12.0;
+  for (let t = 0; t < nFrames; t++) {
+    let sum = 0.0;
+    for (let p = 0; p < 12; p++) sum += chroma[p * nFrames + t];
+    const floor = sum * scale;
+    let sumSq = 0.0;
+    for (let p = 0; p < 12; p++) {
+      const v = chroma[p * nFrames + t] - floor;
+      out[p * nFrames + t] = v;
+      sumSq += v * v;
+    }
+    if (sumSq > 1e-12) {
+      const inv = 1.0 / Math.sqrt(sumSq);
+      for (let p = 0; p < 12; p++) out[p * nFrames + t] *= inv;
+    }
+  }
+  return out;
+}
+
+/**
  * Shared post-projection feature assembly from raw harmonic chroma arrays
  * (rawCqt = bankAll linear, rawAll = bankAll CENS, rawMel = bankMel linear).
  */
@@ -1038,17 +1317,21 @@ function finalizeFeaturesFromRawChroma(rawAll, rawMel, rawCqt, nFrames, duration
   // 1. Full harmonic CENS-style chroma (all_corr)
   const smoothAll = uniformFilterTime(rawAll, nFrames, 5);
   const pooledAll = pool2d(normalizeFramewise(smoothAll, nFrames), nFrames, POOL);
-  const allCorr = normalizeFramewise(pooledAll.data, pooledAll.frames);
+  const allCorrBase = normalizeFramewise(pooledAll.data, pooledAll.frames);
 
   // 2. Melody-register pre-emphasized chroma (melody_corr)
   const smoothMel = uniformFilterTime(rawMel, nFrames, 5);
   const pooledMel = pool2d(normalizeFramewise(smoothMel, nFrames), nFrames, POOL);
-  const melodyCorr = normalizeFramewise(pooledMel.data, pooledMel.frames);
+  const melodyCorrBase = normalizeFramewise(pooledMel.data, pooledMel.frames);
 
-  // 3. Local-contrast (chord/formant-suppressed) melody chroma
+  // 3. Local-contrast (chord/formant-suppressed) melody chroma (computed before pitch-floor centering)
   const frames = Math.min(pooledAll.frames, pooledMel.frames);
   const contrastWin = Math.max(5, Math.round(contrastSec * POOLED_FPS) | 1);
-  const melodyContrast = localContrastChroma(melodyCorr, frames, contrastWin);
+  const melodyContrast = localContrastChroma(melodyCorrBase, frames, contrastWin);
+
+  // Remove per-frame broadband chroma floor so dense MIDI templates do not gain DC noise bias
+  const allCorr = centerFloorChroma(allCorrBase, pooledAll.frames, 0.75);
+  const melodyCorr = centerFloorChroma(melodyCorrBase, pooledMel.frames, 0.75);
 
   // 4. Top-K=3 masked pooled CQT-like chroma for fast Stage 2 DTW
   const pooledCqt = pool2d(rawCqt, nFrames, POOL);
@@ -1159,6 +1442,11 @@ export class StreamingAudioExtractor {
     this._hpssScratch = new Float32Array(HPSS_KERNEL_T);
     this._percWin = new Float32Array(HPSS_KERNEL_F);
     this._hMagFrame = new Float32Array(N_BINS);
+    // Incremental O(K) sorted sliding-window buffer for committed time-axis HPSS median (N_BINS * 17 = ~31 KB)
+    this._hpssTimeWin = new Float32Array(N_BINS * HPSS_KERNEL_T);
+    this._hpssTimeReady = false;
+    this._tmpMag0 = new Float32Array(N_BINS);
+    this._tmpMag1 = new Float32Array(N_BINS);
   }
 
   get totalDurationSec() {
@@ -1388,8 +1676,8 @@ export class StreamingAudioExtractor {
     if (readyCount === 0) return;
 
     const { hann, stftRe: re, stftIm: im } = getStftAssets();
-    const tmpMag0 = new Float32Array(N_BINS);
-    const tmpMag1 = new Float32Array(N_BINS);
+    const tmpMag0 = this._tmpMag0;
+    const tmpMag1 = this._tmpMag1;
 
     let done = 0;
     while (done + 1 < readyCount) {
@@ -1484,25 +1772,86 @@ export class StreamingAudioExtractor {
   _commitReadyHpssFrames() {
     const scratch = this._hpssScratch;
     const hMag = this._hMagFrame;
+    const magRing = this.magRing;
+    const percRing = this.percRing;
+    const timeWin = this._hpssTimeWin;
+    const ringMask = this.stftRingCap - 1;
 
     // Frame `f` is permanently finalized once frame `f + HPSS_HALF_T` exists
     while (this.hpssCommittedFrames + HPSS_HALF_T < this.stftTotalFrames) {
       const f = this.hpssCommittedFrames;
-      const t0 = Math.max(0, f - HPSS_HALF_T);
-      const t1 = f + HPSS_HALF_T;
-      const count = t1 - t0 + 1;
-      const fSlotOff = (f % this.stftRingCap) * N_BINS;
+      const fSlotOff = (f & ringMask) * N_BINS;
 
-      for (let k = 0; k < N_BINS; k++) {
-        let c = 0;
-        for (let ti = t0; ti <= t1; ti++) {
-          scratch[c++] = this.magRing[(ti % this.stftRingCap) * N_BINS + k];
+      if (f < HPSS_HALF_T) {
+        // Growing prefix (f = 0..7): window has fewer than HPSS_KERNEL_T frames
+        const t1 = f + HPSS_HALF_T;
+        const count = t1 + 1;
+        for (let k = 0; k < N_BINS; k++) {
+          for (let ti = 0; ti <= t1; ti++) {
+            scratch[ti] = magRing[(ti & ringMask) * N_BINS + k];
+          }
+          const h = smallMedian(scratch, count);
+          const p = percRing[fSlotOff + k];
+          const h2 = h * h;
+          const denom = h2 + p * p;
+          hMag[k] = denom > 1e-12 ? magRing[fSlotOff + k] * (h2 / denom) : 0.0;
         }
-        const h = smallMedian(scratch, count);
-        const p = this.percRing[fSlotOff + k];
-        const h2 = h * h;
-        const denom = h2 + p * p;
-        hMag[k] = denom > 1e-12 ? this.magRing[fSlotOff + k] * (h2 / denom) : 0.0;
+      } else if (!this._hpssTimeReady) {
+        // First full-width frame (f === HPSS_HALF_T): seed persistent sorted window per bin
+        const t0 = f - HPSS_HALF_T;
+        const t1 = f + HPSS_HALF_T;
+        for (let k = 0; k < N_BINS; k++) {
+          const wOff = k * HPSS_KERNEL_T;
+          let c = 0;
+          for (let ti = t0; ti <= t1; ti++) {
+            const v = magRing[(ti & ringMask) * N_BINS + k];
+            let pos = c - 1;
+            while (pos >= 0 && timeWin[wOff + pos] > v) {
+              timeWin[wOff + pos + 1] = timeWin[wOff + pos];
+              pos--;
+            }
+            timeWin[wOff + pos + 1] = v;
+            c++;
+          }
+          const h = timeWin[wOff + HPSS_HALF_T];
+          const p = percRing[fSlotOff + k];
+          const h2 = h * h;
+          const denom = h2 + p * p;
+          hMag[k] = denom > 1e-12 ? magRing[fSlotOff + k] * (h2 / denom) : 0.0;
+        }
+        this._hpssTimeReady = true;
+      } else {
+        // Steady-state O(K) single-element replace per bin (eliminates O(K^2) sort per frame)
+        const oldOff = ((f - HPSS_HALF_T - 1) & ringMask) * N_BINS;
+        const newOff = ((f + HPSS_HALF_T) & ringMask) * N_BINS;
+        const lastIdx = HPSS_KERNEL_T - 1;
+        for (let k = 0; k < N_BINS; k++) {
+          const wOff = k * HPSS_KERNEL_T;
+          const oldVal = magRing[oldOff + k];
+          const newVal = magRing[newOff + k];
+          if (oldVal !== newVal) {
+            let pos = 0;
+            while (pos < lastIdx && timeWin[wOff + pos] !== oldVal) pos++;
+            if (newVal > oldVal) {
+              while (pos < lastIdx && timeWin[wOff + pos + 1] < newVal) {
+                timeWin[wOff + pos] = timeWin[wOff + pos + 1];
+                pos++;
+              }
+              timeWin[wOff + pos] = newVal;
+            } else {
+              while (pos > 0 && timeWin[wOff + pos - 1] > newVal) {
+                timeWin[wOff + pos] = timeWin[wOff + pos - 1];
+                pos--;
+              }
+              timeWin[wOff + pos] = newVal;
+            }
+          }
+          const h = timeWin[wOff + HPSS_HALF_T];
+          const p = percRing[fSlotOff + k];
+          const h2 = h * h;
+          const denom = h2 + p * p;
+          hMag[k] = denom > 1e-12 ? magRing[fSlotOff + k] * (h2 / denom) : 0.0;
+        }
       }
 
       // Append to bounded circular chroma buffer
@@ -1664,32 +2013,49 @@ export class StreamingAudioExtractor {
     const availTotalFrames = this.chromaCount + tailHpssCount;
     const effectiveSec = windowSec > 0 ? Math.min(windowSec, this.rollingMaxSec) : this.rollingMaxSec;
     const requestedFrames = Math.max(1, Math.floor((effectiveSec * TARGET_SR) / HOP_LENGTH) + 1);
-    const nFrames = Math.min(availTotalFrames, requestedFrames);
-    const startOffsetInAvail = availTotalFrames - nFrames;
+    let nFrames = Math.min(availTotalFrames, requestedFrames);
+    let startOffsetInAvail = availTotalFrames - nFrames;
+    // Keep partial window cuts aligned to even global STFT frames so POOL=2 frame boundaries
+    // remain invariant across successive live updates (enables exact incremental block caching).
+    const globalAvailStart = totalStftExpected - availTotalFrames;
+    let globalStftStart = globalAvailStart + startOffsetInAvail;
+    if (windowSec > 0 && startOffsetInAvail > 0 && (globalStftStart & 1) === 1 && nFrames > 2) {
+      startOffsetInAvail++;
+      globalStftStart++;
+      nFrames--;
+    }
 
-    const rawAll = new Float32Array(12 * nFrames);
-    const rawMel = new Float32Array(12 * nFrames);
-    const rawCqt = new Float32Array(12 * nFrames);
+    // Include left history context (when available) so uniformFilterTime(5) & localContrastChroma
+    // have exact context at the left edge of partial windows and produce frame-invariant features.
+    const contrastHalf = (Math.max(5, Math.round(this.contrastSec * POOLED_FPS) | 1) >> 1) + 1;
+    const padPooled = windowSec > 0 && startOffsetInAvail > 0 ? Math.min(Math.floor(startOffsetInAvail / POOL), contrastHalf + 2) : 0;
+    const padStft = padPooled * POOL;
+    const extStartInAvail = startOffsetInAvail - padStft;
+    const extFrames = nFrames + padStft;
 
-    const committedUsed = Math.max(0, this.chromaCount - startOffsetInAvail);
-    const committedStart = Math.max(0, startOffsetInAvail);
+    const rawAll = new Float32Array(12 * extFrames);
+    const rawMel = new Float32Array(12 * extFrames);
+    const rawCqt = new Float32Array(12 * extFrames);
+
+    const committedUsed = Math.max(0, this.chromaCount - extStartInAvail);
+    const committedStart = Math.max(0, extStartInAvail);
     for (let i = 0; i < committedUsed; i++) {
       const ringIdx = ((this.chromaHead + committedStart + i) % this.chromaCap) * 12;
       for (let p = 0; p < 12; p++) {
-        rawAll[p * nFrames + i] = this.rawAllRing[ringIdx + p];
-        rawMel[p * nFrames + i] = this.rawMelRing[ringIdx + p];
-        rawCqt[p * nFrames + i] = this.rawCqtRing[ringIdx + p];
+        rawAll[p * extFrames + i] = this.rawAllRing[ringIdx + p];
+        rawMel[p * extFrames + i] = this.rawMelRing[ringIdx + p];
+        rawCqt[p * extFrames + i] = this.rawCqtRing[ringIdx + p];
       }
     }
 
-    const tailStart = Math.max(0, startOffsetInAvail - this.chromaCount);
+    const tailStart = Math.max(0, extStartInAvail - this.chromaCount);
     for (let u = tailStart; u < tailHpssCount; u++) {
       const dstT = committedUsed + (u - tailStart);
       const srcOff = u * 12;
       for (let p = 0; p < 12; p++) {
-        rawAll[p * nFrames + dstT] = tailAll[srcOff + p];
-        rawMel[p * nFrames + dstT] = tailMel[srcOff + p];
-        rawCqt[p * nFrames + dstT] = tailCqt[srcOff + p];
+        rawAll[p * extFrames + dstT] = tailAll[srcOff + p];
+        rawMel[p * extFrames + dstT] = tailMel[srcOff + p];
+        rawCqt[p * extFrames + dstT] = tailCqt[srcOff + p];
       }
     }
 
@@ -1697,6 +2063,30 @@ export class StreamingAudioExtractor {
     const durationSec =
       windowSec > 0 ? Math.min(fullDurationSec, windowSec) : Math.min(fullDurationSec, this.rollingMaxSec);
 
-    return finalizeFeaturesFromRawChroma(rawAll, rawMel, rawCqt, nFrames, durationSec, this.contrastSec);
+    let feat = finalizeFeaturesFromRawChroma(rawAll, rawMel, rawCqt, extFrames, durationSec, this.contrastSec);
+    if (padPooled > 0 && feat.frames > padPooled) {
+      const oldF = feat.frames;
+      const newF = oldF - padPooled;
+      const trim = (src) => {
+        const dst = new Float32Array(12 * newF);
+        for (let p = 0; p < 12; p++) {
+          dst.set(src.subarray(p * oldF + padPooled, p * oldF + oldF), p * newF);
+        }
+        return dst;
+      };
+      feat = {
+        allCorr: trim(feat.allCorr),
+        melodyCorr: trim(feat.melodyCorr),
+        melodyContrast: trim(feat.melodyContrast),
+        dtwChroma: trim(feat.dtwChroma),
+        frames: newF,
+        durationSec,
+      };
+    }
+    // Attach global pooled frame coordinates for live incremental block caching:
+    const committedPooledEnd = Math.floor(Math.max(0, this.hpssCommittedFrames - 2) / POOL);
+    feat.startFrame = Math.floor(globalStftStart / POOL);
+    feat.stableEndFrame = Math.max(feat.startFrame, committedPooledEnd - contrastHalf);
+    return feat;
   }
 }
