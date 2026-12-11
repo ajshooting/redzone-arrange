@@ -1,5 +1,8 @@
 # redzone-arrange
 
+[![GitHub Release](https://img.shields.io/github/v/release/ajshooting/redzone-arrange?label=GitHub%20Release)](https://github.com/ajshooting/redzone-arrange/releases/latest)
+[![Chrome Web Store](https://img.shields.io/chrome-web-store/v/ojbhdpnpckgcabnhfnchjidjgbgobnmm?label=Chrome%20Web%20Store)](https://chromewebstore.google.com/detail/red-zone-arrange-identifi/ojbhdpnpckgcabnhfnchjidjgbgobnmm)
+
 「RED ZONE」系アレンジ（音MAD・東方アレンジなどの「〇〇 ZONE」シリーズ）の音声から、元になったアレンジ曲を判定するツールです。機械学習は使わず、MIDI から作った特徴量との照合で判定します。
 
 - `extension/` — Chrome / Brave 拡張機能。再生中のタブ音声をサイドパネルで判定します
