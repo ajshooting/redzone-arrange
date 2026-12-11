@@ -84,6 +84,40 @@
         </ol>
       </section>
 
+      <details class="zone-details">
+        <summary class="zone-summary">設定</summary>
+        <div class="settings-list">
+          <button
+            type="button"
+            id="autoStartToggle"
+            class="setting-row"
+            role="switch"
+            aria-checked="false"
+            aria-describedby="autoStartDesc"
+          >
+            <span class="setting-text">
+              <span class="setting-title">パネルを開いたら自動で開始</span>
+              <span id="autoStartDesc" class="setting-desc">ツールバーのアイコンで開いたとき、そのタブの音声で連続モニターを始めます</span>
+            </span>
+            <span class="switch" aria-hidden="true"></span>
+          </button>
+          <button
+            type="button"
+            id="stopOnEndToggle"
+            class="setting-row"
+            role="switch"
+            aria-checked="true"
+            aria-describedby="stopOnEndDesc"
+          >
+            <span class="setting-text">
+              <span class="setting-title">動画が終わったら停止</span>
+              <span id="stopOnEndDesc" class="setting-desc">タブ音声のとき、動画の再生が終わったら止めて全体で確定します</span>
+            </span>
+            <span class="switch" aria-hidden="true"></span>
+          </button>
+        </div>
+      </details>
+
       <details id="zoneDetails" class="zone-details" hidden>
         <summary class="zone-summary">対応 ZONE 一覧 <span id="zoneCount" class="zone-count"></span></summary>
         <ul id="zoneList" class="zone-list"></ul>

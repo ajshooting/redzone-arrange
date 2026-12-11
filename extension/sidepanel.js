@@ -30,6 +30,8 @@ const meterCtx = meterCanvas.getContext("2d");
 const zoneDetailsEl = document.getElementById("zoneDetails");
 const zoneCountEl = document.getElementById("zoneCount");
 const zoneListEl = document.getElementById("zoneList");
+const autoStartToggle = document.getElementById("autoStartToggle");
+const stopOnEndToggle = document.getElementById("stopOnEndToggle");
 
 const sourceButtons = Array.from(document.querySelectorAll("[data-source]"));
 const windowButtons = Array.from(document.querySelectorAll("[data-window]"));
@@ -43,10 +45,14 @@ const SETTINGS_KEY = "rz.monitorSettings.v1";
 let sourceMode = "tab"; // "tab" | "picker" | "mic"
 let partialWindowSec = 10; // 0 = whole session
 let partialIntervalMs = 500;
+let autoStartOnOpen = false; // start monitoring (tab audio) as soon as the panel has loaded
+let stopOnMediaEnd = true; // tab audio: stop and finalize when the tab's video ends
+let autoStartPending = false; // set at load, consumed once the fingerprint DB is ready
 let dbReady = false;
 let trackCount = 0;
 
 let isRecording = false;
+let isStarting = false;
 let captureTabId = null; // tab whose audio is captured ("tab" source only)
 let endWatchToken = 0; // identifies the current session's playback-end watcher
 let stoppedByMediaEnd = false;
@@ -119,6 +125,9 @@ worker.onmessage = (event) => {
     recordBtn.disabled = false;
     updateRecordButtonText();
     renderZoneList(msg.trackNames);
+    // Tab audio only: the picker and the mic need a click in the panel anyway.
+    if (autoStartPending && sourceMode === "tab") startRecording({ auto: true });
+    autoStartPending = false;
     return;
   }
 
@@ -237,6 +246,10 @@ function setControlsDisabled(disabled) {
   for (const b of sourceButtons) b.disabled = disabled;
 }
 
+function setSwitch(btn, on) {
+  btn.setAttribute("aria-checked", String(on));
+}
+
 function markActive(buttons, activeBtn) {
   for (const b of buttons) {
     const active = b === activeBtn;
@@ -263,13 +276,22 @@ function loadSettings() {
     partialIntervalMs = saved.intervalMs;
     markActive(intervalButtons, intBtn);
   }
+  if (saved && typeof saved.autoStart === "boolean") autoStartOnOpen = saved.autoStart;
+  if (saved && typeof saved.stopOnEnd === "boolean") stopOnMediaEnd = saved.stopOnEnd;
+  setSwitch(autoStartToggle, autoStartOnOpen);
+  setSwitch(stopOnEndToggle, stopOnMediaEnd);
 }
 
 function saveSettings() {
   try {
     localStorage.setItem(
       SETTINGS_KEY,
-      JSON.stringify({ windowSec: partialWindowSec, intervalMs: partialIntervalMs })
+      JSON.stringify({
+        windowSec: partialWindowSec,
+        intervalMs: partialIntervalMs,
+        autoStart: autoStartOnOpen,
+        stopOnEnd: stopOnMediaEnd,
+      })
     );
   } catch {
     // Storage unavailable: settings simply won't persist
@@ -610,8 +632,15 @@ function cleanupAudio() {
   }
 }
 
-async function startRecording() {
-  if (!dbReady || isRecording) return;
+// How long an auto-start waits for the AudioContext to run. Nothing in the panel has been
+// clicked yet, so an autoplay restriction could keep it suspended; capturing a tab mutes it
+// until the context plays it back, so give up rather than leave the tab silent.
+const AUTO_START_RESUME_MS = 3000;
+
+async function startRecording({ auto = false } = {}) {
+  // isStarting: a click on the button while an auto-start is still acquiring the stream
+  if (!dbReady || isRecording || isStarting) return;
+  isStarting = true;
   hideFeedback();
 
   try {
@@ -621,7 +650,17 @@ async function startRecording() {
     // and preserve crystal-clear tab audio pass-through; worker resamples cleanly to 22050 Hz.
     audioCtx = new AudioContext();
     if (audioCtx.state === "suspended") {
-      await audioCtx.resume();
+      if (auto) {
+        await Promise.race([
+          audioCtx.resume().catch(() => {}),
+          new Promise((resolve) => setTimeout(resolve, AUTO_START_RESUME_MS)),
+        ]);
+        if (audioCtx.state !== "running") {
+          throw new Error("ブラウザの自動再生の制限で音声処理を始められませんでした。「連続モニターを開始」を押してください。");
+        }
+      } else {
+        await audioCtx.resume();
+      }
     }
 
     await audioCtx.audioWorklet.addModule(chrome.runtime.getURL("pcm-worklet.js"));
@@ -691,9 +730,9 @@ async function startRecording() {
     lastPartialSentMs = performance.now();
     schedulePartial(partialIntervalMs);
 
-    // Tab source: stop automatically when the video in that tab finishes playing.
+    // Tab source: stop automatically when the video in that tab finishes playing (if enabled).
     stoppedByMediaEnd = false;
-    if (sourceMode === "tab" && captureTabId !== null) {
+    if (stopOnMediaEnd && sourceMode === "tab" && captureTabId !== null) {
       startPlaybackEndWatch(captureTabId);
     }
 
@@ -701,7 +740,10 @@ async function startRecording() {
   } catch (err) {
     cleanupAudio();
     setIdleVisuals();
-    showFeedback(err instanceof Error ? err.message : String(err));
+    const message = err instanceof Error ? err.message : String(err);
+    showFeedback(auto ? `自動開始できませんでした：${message}` : message);
+  } finally {
+    isStarting = false;
   }
 }
 
@@ -853,8 +895,27 @@ recordBtn.addEventListener("click", () => {
   }
 });
 
+// Takes effect the next time the panel is opened.
+autoStartToggle.addEventListener("click", () => {
+  autoStartOnOpen = !autoStartOnOpen;
+  setSwitch(autoStartToggle, autoStartOnOpen);
+  saveSettings();
+});
+
+// Applies to the running session too.
+stopOnEndToggle.addEventListener("click", () => {
+  stopOnMediaEnd = !stopOnMediaEnd;
+  setSwitch(stopOnEndToggle, stopOnMediaEnd);
+  saveSettings();
+  if (!isRecording || sourceMode !== "tab" || captureTabId === null) return;
+  if (stopOnMediaEnd) startPlaybackEndWatch(captureTabId);
+  else stopPlaybackEndWatch();
+});
+
 // Initial paint
 document.getElementById("changelogLink").textContent = `v${chrome.runtime.getManifest().version} · 更新履歴`;
 loadSettings();
+// The panel page loads each time it is opened; the DB-ready handler starts the session.
+autoStartPending = autoStartOnOpen;
 updateTimerDisplay(0);
 drawMeter(false);
