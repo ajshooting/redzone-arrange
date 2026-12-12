@@ -12,6 +12,8 @@ from .config import (
     TOP_K_PITCHES,
     V3Config,
     build_v3_config,
+    candidate_key,
+    candidate_label,
     resolve_audio_paths,
     resolve_midi_paths,
 )
@@ -28,6 +30,8 @@ __all__ = [
     "DEFAULT_MIDI_GLOB",
     "V3Config",
     "build_v3_config",
+    "candidate_key",
+    "candidate_label",
     "resolve_audio_paths",
     "resolve_midi_paths",
 ]

@@ -19,6 +19,8 @@ import librosa
 from redzone_arrange.config import (
     DEFAULT_MIDI_GLOB,
     SR,
+    candidate_key,
+    candidate_label,
     resolve_audio_paths,
     resolve_midi_paths,
 )
@@ -52,7 +54,7 @@ def load_or_extract_midis(
     for mp in midi_paths:
         feat = extract_midi_improved(mp)
         if feat is not None:
-            midi_feats[os.path.basename(mp)] = feat
+            midi_feats[candidate_key(mp, midi_glob)] = feat
 
     if cache_path:
         save_midi_cache(cache_path, midi_feats)
@@ -122,7 +124,10 @@ def main() -> None:
         fuse_w_dtw_contrast=0.0 if args.no_dtw else 0.10,
     )
 
-    print(f"MIDI candidates: {len(midi_feats)} (loaded in {t_midi:.2f}s)")
+    groups = {k: candidate_label(k) for k in midi_feats}
+    n_labels = len(set(groups.values()))
+    tmpl_note = f" ({len(midi_feats)} templates)" if n_labels != len(midi_feats) else ""
+    print(f"MIDI candidates: {n_labels}{tmpl_note} (loaded in {t_midi:.2f}s)")
     print(f"Audio queries:   {len(audio_paths)}")
     if args.timeline:
         print(f"Mode:            Timeline (window={args.window_sec:.1f}s, hop={args.hop_sec:.1f}s)")
@@ -134,7 +139,7 @@ def main() -> None:
     duration = (args.end - args.start) if (args.end is not None and args.end > args.start) else None
     predictions = {}
     labels: Dict[str, str] = {}
-    midi_names = sorted(midi_feats.keys())
+    midi_names = sorted(set(groups.values()))
 
     t_q0 = time.perf_counter()
     for ap in audio_paths:
@@ -150,6 +155,7 @@ def main() -> None:
                 window_sec=args.window_sec,
                 hop_sec=args.hop_sec,
                 min_confidence=args.min_confidence,
+                groups=groups,
             )
             print("\n==================================================")
             print(f"Timeline: {q_name}")
@@ -162,7 +168,7 @@ def main() -> None:
                 )
             continue
 
-        ranked, diag = rank_query_improved(a_feat, midi_feats, cfg=cfg)
+        ranked, diag = rank_query_improved(a_feat, midi_feats, cfg=cfg, groups=groups)
         predictions[q_name] = ranked
 
         lb = infer_label(q_name, midi_names)

@@ -39,6 +39,8 @@
 .venv/bin/python export_fingerprints.py
 ```
 
+`--midi-glob` にフォルダを渡すと、その直下の MIDI に加えて、アレンジごとのサブフォルダ（`<フォルダ>/<アレンジ名>/*.mid`）も読み込みます。同じサブフォルダにある MIDI（別の採譜や、曲の別の区間など）は同じアレンジのテンプレートとして扱い、いちばんよく一致したものでそのアレンジを順位付けします。
+
 `experiments/` のスクリプトは、リポジトリ直下から `PYTHONPATH=. .venv/bin/python experiments/<name>.py` で実行します。
 
 ## テスト

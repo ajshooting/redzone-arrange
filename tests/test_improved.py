@@ -212,6 +212,44 @@ class TestImprovedMatcher(unittest.TestCase):
             # At most 3 candidates * (5 shifts * 2 DTW cues + 2 de-modulated DTW calls) = 36 calls
             self.assertLessEqual(mock_dtw.call_count, 36)
 
+    def test_grouped_templates_rank_arranges_by_their_best_variant(self) -> None:
+        """Several templates of one arrange are scored as one label via its best template."""
+        rng = np.random.default_rng(7)
+        n_midi = 80
+        shared_backing = np.zeros((12, n_midi), dtype=np.float64)
+        for idx, ch in enumerate([(0, 4, 7), (5, 9, 0), (7, 11, 2), (9, 0, 4), (2, 5, 9)]):
+            for p in ch:
+                shared_backing[p, idx * 16 : min((idx + 1) * 16, n_midi)] = 1.0
+        shared_backing = normalize_framewise(shared_backing)
+        songs = {i: _make_synthetic_song(rng, shared_backing, n_midi, melody_seed=300 + i) for i in range(6)}
+
+        audio = normalize_framewise(rng.random((12, 120)) * 0.2)
+        audio[:, 20:100] = normalize_framewise(1.5 * shared_backing + 1.0 * songs[3].melody_corr)
+        a_feat = AudioImprovedFeatures(
+            all_corr=audio,
+            melody_corr=audio,
+            melody_contrast=local_contrast_chroma(audio, win_frames=17),
+            dtw_chroma=audio,
+        )
+        cfg = ImprovedConfig(rates=(1.0,), window_rates=(1.0,), window_sec=2.0, window_hop_sec=1.0, stage2_topk=3)
+
+        # Label "C" holds a decoy variant (another melody) next to the true one.
+        feats = {"A/a.mid": songs[0], "B/b.mid": songs[1], "C/decoy.mid": songs[2], "C/true.mid": songs[3],
+                 "D/d.mid": songs[4], "E/e.mid": songs[5]}
+        groups = {k: k.split("/")[0] for k in feats}
+        with patch("redzone_arrange.improved.subseq_dtw_score", return_value=0.1):
+            ranked, diag = rank_query_improved(a_feat, feats, cfg=cfg, pooled_fps=20.0, groups=groups)
+            self.assertEqual([r[0] for r in ranked].count("C"), 1)
+            self.assertEqual(len(ranked), 5)
+            self.assertEqual(ranked[0][0], "C")
+            self.assertEqual(diag["best_template"]["C"], "C/true.mid")
+
+            # One template per label behaves exactly like the ungrouped ranking.
+            flat = {k: v for k, v in feats.items() if k != "C/decoy.mid"}
+            ungrouped, _ = rank_query_improved(a_feat, flat, cfg=cfg, pooled_fps=20.0)
+            identity, _ = rank_query_improved(a_feat, flat, cfg=cfg, pooled_fps=20.0, groups={k: k for k in flat})
+            self.assertEqual(ungrouped, identity)
+
     def test_robust_zscore_resists_single_outlier_and_preserves_good_tail(self) -> None:
         # 5 normal candidates + 1 extreme outlier
         scores = {"A": 0.10, "B": 0.12, "C": 0.14, "D": 0.15, "E": 0.16, "OUTLIER": 100.0}

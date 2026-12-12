@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 import unittest
 
 import numpy as np
 
+from redzone_arrange.config import candidate_key, candidate_label, resolve_midi_paths
 from redzone_arrange.features import filter_top_k_chroma, normalize_framewise
 from redzone_arrange.fusion import (
     FusionParam,
@@ -121,6 +124,18 @@ class TestCoreRefactoring(unittest.TestCase):
         for audio_name, expected in cases.items():
             with self.subTest(audio_name=audio_name):
                 self.assertEqual(infer_label(audio_name, midi_names), expected)
+
+    def test_candidate_folder_with_one_subfolder_per_arrange(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            for rel in ("FLAT ZONE.mid", "ALICE ZONE/a.mid", "ALICE ZONE/b @000-016.mid", "ALICE ZONE/notes.txt"):
+                os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
+                open(os.path.join(d, rel), "wb").close()
+            keys = [candidate_key(p, d) for p in resolve_midi_paths(d)]
+            self.assertEqual(sorted(keys), ["ALICE ZONE/a.mid", "ALICE ZONE/b @000-016.mid", "FLAT ZONE.mid"])
+            self.assertEqual(sorted({candidate_label(k) for k in keys}), ["ALICE ZONE", "FLAT ZONE.mid"])
+            # A glob keeps the old flat behaviour: names are file names
+            flat = resolve_midi_paths(os.path.join(d, "*.mid"))
+            self.assertEqual([candidate_key(p, os.path.join(d, "*.mid")) for p in flat], ["FLAT ZONE.mid"])
 
     def test_fuse_scores_uses_dominant_branch_shift(self) -> None:
         v3_scores = {"A.mid": 0.1, "B.mid": 0.8}

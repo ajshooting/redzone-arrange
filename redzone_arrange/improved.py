@@ -30,7 +30,7 @@ Key domain-driven improvements over MY-BEST + V3:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy import fft
@@ -40,6 +40,14 @@ from .features import AudioImprovedFeatures, MidiImprovedFeatures
 from .matching import stretch_2d, subseq_dtw_score
 
 RankedList = List[Tuple[str, float, int]]
+
+
+def group_members(names: Sequence[str], groups: Optional[Mapping[str, str]]) -> Dict[str, List[str]]:
+    """Map each arrange label to its templates (a template without a label is its own label)."""
+    members: Dict[str, List[str]] = {}
+    for n in names:
+        members.setdefault(groups.get(n, n) if groups else n, []).append(n)
+    return members
 
 
 @dataclass(frozen=True)
@@ -105,6 +113,8 @@ class ImprovedConfig:
     # Stage 2: targeted top-K track-weighted DTW reranking (multi-peak + de-modulated)
     stage2_topk: int = 14
     stage2_shift_radius: int = 1
+    # When several templates share one arrange label, DTW-rescore only its best few templates
+    stage2_templates_per_label: int = 2
     # Stage 3: robust Z-score fusion weights (lower score = better match)
     fuse_w_joint: float = 0.28
     fuse_w_mel_con: float = 0.14
@@ -681,13 +691,16 @@ def slice_audio_windows(
 def compute_hubness_penalties(
     midi_feats: Dict[str, MidiImprovedFeatures],
     cfg: ImprovedConfig,
+    groups: Optional[Mapping[str, str]] = None,
 ) -> Tuple[Dict[str, float], Dict[str, float]]:
     """Compute one-sided per-MIDI calibration penalties (pen_joint, pen_mc) from MIDI metadata only.
 
     - Arpeggio-overlap excess: penalizes only MIDIs above the 75th percentile of Track-0 melody
       overlap with their own Track-2 arpeggio (prevents arpeggio-only false-positive hijacking).
     - Length excess: mildly penalizes templates significantly longer than the median (e.g. 24s vs 11.6s)
-      to neutralize extreme-value multiple-lag bias on short clips.
+      to neutralize extreme-value multiple-lag bias on short clips. With ``groups`` the median is
+      taken over each arrange's shortest template, so extra long section templates of some arranges
+      do not shift the reference length of all the others.
     """
     names = list(midi_feats.keys())
     pen_joint: Dict[str, float] = {n: 0.0 for n in names}
@@ -708,7 +721,10 @@ def compute_hubness_penalties(
                     pen_joint[n] += w_mc_frac * cfg.hubness_arp_weight * ex
 
     if cfg.hubness_length_weight > 0.0:
-        lengths = [float(midi_feats[n].weighted_corr.shape[1]) for n in names]
+        lengths = [
+            min(float(midi_feats[n].weighted_corr.shape[1]) for n in ms)
+            for ms in group_members(names, groups).values()
+        ]
         med_len = max(float(np.median(lengths)), 1.0)
         for n in names:
             ex_len = max(0.0, float(np.log2(midi_feats[n].weighted_corr.shape[1] / med_len)))
@@ -725,12 +741,16 @@ def window_vote_and_peak_scores(
     midi_feats: Dict[str, MidiImprovedFeatures],
     cfg: ImprovedConfig,
     pooled_fps: float = FPS / POOL,
+    groups: Optional[Mapping[str, str]] = None,
 ) -> Tuple[Dict[str, float], Dict[str, float]]:
     """Compute both confidence-weighted RRF votes and peak single-window excess scores.
 
     Each window runs modulation-aware Block-Viterbi (capped at 3 blocks = ~2s each)
     so windows straddling a mid-clip key modulation remain accurate without heavy overhead.
+    With ``groups`` (template -> arrange label), each window ranks labels by their best template,
+    so variants of one arrange neither split its votes nor crowd out other arranges.
     """
+    members = group_members(list(midi_feats.keys()), groups)
     windows = slice_audio_windows(
         audio_feat,
         window_sec=cfg.window_sec,
@@ -738,17 +758,17 @@ def window_vote_and_peak_scores(
         max_windows=cfg.max_windows,
         pooled_fps=pooled_fps,
     )
-    votes: Dict[str, float] = {name: 0.0 for name in midi_feats.keys()}
-    peak_excess: Dict[str, float] = {name: 0.0 for name in midi_feats.keys()}
+    votes: Dict[str, float] = {label: 0.0 for label in members}
+    peak_excess: Dict[str, float] = {label: 0.0 for label in members}
     if not windows or not midi_feats:
         return votes, peak_excess
 
-    pen_joint, pen_mc = compute_hubness_penalties(midi_feats, cfg)
+    pen_joint, pen_mc = compute_hubness_penalties(midi_feats, cfg, groups)
     total_conf = 0.0
-    fallback_votes: Dict[str, float] = {name: 0.0 for name in midi_feats.keys()}
+    fallback_votes: Dict[str, float] = {label: 0.0 for label in members}
 
     for w_feat in windows:
-        w_scores = []
+        t_sims: Dict[str, float] = {}
         for name, m_feat in midi_feats.items():
             res = joint_corr_details(
                 w_feat,
@@ -758,8 +778,8 @@ def window_vote_and_peak_scores(
                 use_segment_robust=False,
                 max_blocks_override=3,
             )
-            sim = 0.65 * (res.joint_score - pen_joint[name]) + 0.35 * (res.mel_con_score - pen_mc[name])
-            w_scores.append((name, sim))
+            t_sims[name] = 0.65 * (res.joint_score - pen_joint[name]) + 0.35 * (res.mel_con_score - pen_mc[name])
+        w_scores = [(label, max(t_sims[n] for n in ms)) for label, ms in members.items()]
         w_scores.sort(key=lambda x: x[1], reverse=True)
 
         sims = np.array([s for _, s in w_scores], dtype=np.float64)
@@ -846,50 +866,68 @@ def rank_query_improved(
     midi_feats: Dict[str, MidiImprovedFeatures],
     cfg: Optional[ImprovedConfig] = None,
     pooled_fps: float = FPS / POOL,
+    groups: Optional[Mapping[str, str]] = None,
 ) -> Tuple[RankedList, Dict[str, Dict[str, float]]]:
     """Run the full two-stage modulation-aware matching pipeline for a single query.
 
+    ``groups`` maps template names to arrange labels. Each label is scored by its best
+    template, so the ranking and the robust Z-scores are over arranges, not templates;
+    without it every template is its own label (the original behaviour).
+
     Returns:
       (ranked_list, diagnostics)
-      where ``ranked_list`` is sorted lower-score-first ``[(name, score, shift), ...]``.
+      where ``ranked_list`` is sorted lower-score-first ``[(label, score, shift), ...]``.
     """
     cfg = cfg or ImprovedConfig()
     if not midi_feats:
         return [], {}
+    members = group_members(list(midi_feats.keys()), groups)
 
     # --- Stage 1: Exact All-Lag Block-Viterbi joint + melody-focused alignment ---
-    pen_joint, pen_mc = compute_hubness_penalties(midi_feats, cfg)
-    joint_raw: Dict[str, float] = {}
-    mel_con_raw: Dict[str, float] = {}
-    stage1_details: Dict[str, JointAlignmentResult] = {}
+    pen_joint, pen_mc = compute_hubness_penalties(midi_feats, cfg, groups)
+    t_joint: Dict[str, float] = {}
+    t_mc: Dict[str, float] = {}
+    t_details: Dict[str, JointAlignmentResult] = {}
 
     for name, m_feat in midi_feats.items():
         res = joint_corr_details(audio_feat, m_feat, cfg, use_segment_robust=True)
-        stage1_details[name] = res
-        joint_raw[name] = res.joint_score - pen_joint[name]
-        mel_con_raw[name] = res.mel_con_score - pen_mc[name]
+        t_details[name] = res
+        t_joint[name] = res.joint_score - pen_joint[name]
+        t_mc[name] = res.mel_con_score - pen_mc[name]
+
+    # Per label: best template by joint score (its alignment details stand for the label)
+    joint_raw: Dict[str, float] = {}
+    mel_con_raw: Dict[str, float] = {}
+    stage1_details: Dict[str, JointAlignmentResult] = {}
+    best_template: Dict[str, str] = {}
+    for label, ms in members.items():
+        rep = max(ms, key=lambda n: t_joint[n])
+        best_template[label] = rep
+        stage1_details[label] = t_details[rep]
+        joint_raw[label] = t_joint[rep]
+        mel_con_raw[label] = max(t_mc[n] for n in ms)
 
     # --- Stage 1b: Confidence-weighted multi-window voting + peak-window excess pooling ---
     need_win = (cfg.fuse_w_window > 0.0) or (cfg.fuse_w_peak_window > 0.0)
     if need_win:
         win_raw, peak_win_raw = window_vote_and_peak_scores(
-            audio_feat, midi_feats, cfg, pooled_fps=pooled_fps
+            audio_feat, midi_feats, cfg, pooled_fps=pooled_fps, groups=groups
         )
     else:
-        win_raw = {name: 0.0 for name in midi_feats.keys()}
-        peak_win_raw = {name: 0.0 for name in midi_feats.keys()}
+        win_raw = {label: 0.0 for label in members}
+        peak_win_raw = {label: 0.0 for label in members}
 
     z_joint = robust_zscore(joint_raw, higher_is_better=True)
     z_mc = robust_zscore(mel_con_raw, higher_is_better=True)
     z_win = (
         robust_zscore(win_raw, higher_is_better=True)
         if cfg.fuse_w_window > 0.0
-        else {n: 0.0 for n in midi_feats}
+        else {n: 0.0 for n in members}
     )
     z_peak = (
         robust_zscore(peak_win_raw, higher_is_better=True)
         if cfg.fuse_w_peak_window > 0.0
-        else {n: 0.0 for n in midi_feats}
+        else {n: 0.0 for n in members}
     )
 
     # Pre-rank for Stage 2 shortlisting
@@ -905,7 +943,7 @@ def rank_query_improved(
             + cfg.fuse_w_peak_window * z_peak[name]
         )
         / s1_denom
-        for name in midi_feats.keys()
+        for name in members
     }
     shortlist = sorted(s1_combined.keys(), key=lambda n: s1_combined[n])[: max(cfg.stage2_topk, 0)]
 
@@ -916,83 +954,93 @@ def rank_query_improved(
     allowed_shifts = set(cfg.shifts)
     need_dtw = (cfg.fuse_w_dtw > 0.0 or cfg.fuse_w_dtw_contrast > 0.0) and bool(shortlist)
 
-    if need_dtw:
-        for name in shortlist:
-            res = stage1_details[name]
-            local_shifts = _collect_stage2_shifts(res, cfg.stage2_shift_radius, allowed_shifts)
+    def _template_dtw(name: str) -> Tuple[float, float, int]:
+        res = t_details[name]
+        local_shifts = _collect_stage2_shifts(res, cfg.stage2_shift_radius, allowed_shifts)
 
-            best_dtw = float("inf")
-            best_con_dtw = float("inf")
-            best_sh = res.joint_shift
-            m_feat = midi_feats[name]
+        best_dtw = float("inf")
+        best_con_dtw = float("inf")
+        best_sh = res.joint_shift
+        m_feat = midi_feats[name]
 
-            for sh in local_shifts:
-                if cfg.fuse_w_dtw > 0.0:
-                    sc = subseq_dtw_score(audio_feat.dtw_chroma, m_feat.weighted_dtw, sh)
-                    if sc < best_dtw:
-                        best_dtw = sc
-                        best_sh = sh
-                if cfg.fuse_w_dtw_contrast > 0.0:
-                    sc_c = subseq_dtw_score(audio_feat.melody_contrast, m_feat.melody_contrast, sh)
-                    if sc_c < best_con_dtw:
-                        best_con_dtw = sc_c
-                        if cfg.fuse_w_dtw <= 0.0:
-                            best_sh = sh
-
-            # When Viterbi detected mid-clip modulation, also score the piecewise de-modulated
-            # trajectory (with a tiny per-switch regularization so unmodulated paths aren't hurt).
-            if cfg.enable_modulation and len(set(res.modulation_shifts)) > 1:
-                n_sw = sum(
-                    1
-                    for a, b in zip(res.modulation_shifts, res.modulation_shifts[1:])
-                    if a != b
-                )
-                dtw_mod_reg = 0.015 * n_sw
-                if res.midi_is_shorter:
-                    if cfg.fuse_w_dtw > 0.0:
-                        m_dtw_mod = apply_piecewise_shift(
-                            m_feat.weighted_dtw, res.modulation_shifts, negate=False
-                        )
-                        sc_m = subseq_dtw_score(audio_feat.dtw_chroma, m_dtw_mod, shift=0) + dtw_mod_reg
-                        if sc_m < best_dtw:
-                            best_dtw = sc_m
-                            best_sh = res.joint_shift
-                    if cfg.fuse_w_dtw_contrast > 0.0:
-                        m_con_mod = apply_piecewise_shift(
-                            m_feat.melody_contrast, res.modulation_shifts, negate=False
-                        )
-                        sc_cm = subseq_dtw_score(audio_feat.melody_contrast, m_con_mod, shift=0) + dtw_mod_reg
-                        if sc_cm < best_con_dtw:
-                            best_con_dtw = sc_cm
-                else:
-                    if cfg.fuse_w_dtw > 0.0:
-                        a_dtw_demod = apply_piecewise_shift(
-                            audio_feat.dtw_chroma, res.modulation_shifts, negate=True
-                        )
-                        sc_m = subseq_dtw_score(a_dtw_demod, m_feat.weighted_dtw, shift=0) + dtw_mod_reg
-                        if sc_m < best_dtw:
-                            best_dtw = sc_m
-                            best_sh = res.joint_shift
-                    if cfg.fuse_w_dtw_contrast > 0.0:
-                        a_con_demod = apply_piecewise_shift(
-                            audio_feat.melody_contrast, res.modulation_shifts, negate=True
-                        )
-                        sc_cm = subseq_dtw_score(a_con_demod, m_feat.melody_contrast, shift=0) + dtw_mod_reg
-                        if sc_cm < best_con_dtw:
-                            best_con_dtw = sc_cm
-
+        for sh in local_shifts:
             if cfg.fuse_w_dtw > 0.0:
-                dtw_raw[name] = best_dtw
+                sc = subseq_dtw_score(audio_feat.dtw_chroma, m_feat.weighted_dtw, sh)
+                if sc < best_dtw:
+                    best_dtw = sc
+                    best_sh = sh
             if cfg.fuse_w_dtw_contrast > 0.0:
-                dtw_con_raw[name] = best_con_dtw
-            dtw_shifts[name] = best_sh
+                sc_c = subseq_dtw_score(audio_feat.melody_contrast, m_feat.melody_contrast, sh)
+                if sc_c < best_con_dtw:
+                    best_con_dtw = sc_c
+                    if cfg.fuse_w_dtw <= 0.0:
+                        best_sh = sh
+
+        # When Viterbi detected mid-clip modulation, also score the piecewise de-modulated
+        # trajectory (with a tiny per-switch regularization so unmodulated paths aren't hurt).
+        if cfg.enable_modulation and len(set(res.modulation_shifts)) > 1:
+            n_sw = sum(
+                1
+                for a, b in zip(res.modulation_shifts, res.modulation_shifts[1:])
+                if a != b
+            )
+            dtw_mod_reg = 0.015 * n_sw
+            if res.midi_is_shorter:
+                if cfg.fuse_w_dtw > 0.0:
+                    m_dtw_mod = apply_piecewise_shift(
+                        m_feat.weighted_dtw, res.modulation_shifts, negate=False
+                    )
+                    sc_m = subseq_dtw_score(audio_feat.dtw_chroma, m_dtw_mod, shift=0) + dtw_mod_reg
+                    if sc_m < best_dtw:
+                        best_dtw = sc_m
+                        best_sh = res.joint_shift
+                if cfg.fuse_w_dtw_contrast > 0.0:
+                    m_con_mod = apply_piecewise_shift(
+                        m_feat.melody_contrast, res.modulation_shifts, negate=False
+                    )
+                    sc_cm = subseq_dtw_score(audio_feat.melody_contrast, m_con_mod, shift=0) + dtw_mod_reg
+                    if sc_cm < best_con_dtw:
+                        best_con_dtw = sc_cm
+            else:
+                if cfg.fuse_w_dtw > 0.0:
+                    a_dtw_demod = apply_piecewise_shift(
+                        audio_feat.dtw_chroma, res.modulation_shifts, negate=True
+                    )
+                    sc_m = subseq_dtw_score(a_dtw_demod, m_feat.weighted_dtw, shift=0) + dtw_mod_reg
+                    if sc_m < best_dtw:
+                        best_dtw = sc_m
+                        best_sh = res.joint_shift
+                if cfg.fuse_w_dtw_contrast > 0.0:
+                    a_con_demod = apply_piecewise_shift(
+                        audio_feat.melody_contrast, res.modulation_shifts, negate=True
+                    )
+                    sc_cm = subseq_dtw_score(a_con_demod, m_feat.melody_contrast, shift=0) + dtw_mod_reg
+                    if sc_cm < best_con_dtw:
+                        best_con_dtw = sc_cm
+        return best_dtw, best_con_dtw, best_sh
+
+    if need_dtw:
+        for label in shortlist:
+            ranked_t = sorted(members[label], key=lambda n: t_joint[n] + t_mc[n], reverse=True)
+            best_dtw, best_con_dtw, best_sh = float("inf"), float("inf"), stage1_details[label].joint_shift
+            for name in ranked_t[: max(cfg.stage2_templates_per_label, 1)]:
+                d, c, sh = _template_dtw(name)
+                if d < best_dtw or (cfg.fuse_w_dtw <= 0.0 and c < best_con_dtw):
+                    best_sh = sh
+                best_dtw = min(best_dtw, d)
+                best_con_dtw = min(best_con_dtw, c)
+            if cfg.fuse_w_dtw > 0.0:
+                dtw_raw[label] = best_dtw
+            if cfg.fuse_w_dtw_contrast > 0.0:
+                dtw_con_raw[label] = best_con_dtw
+            dtw_shifts[label] = best_sh
 
     z_dtw = robust_zscore(dtw_raw, higher_is_better=False) if dtw_raw else {}
     z_dtw_con = robust_zscore(dtw_con_raw, higher_is_better=False) if dtw_con_raw else {}
 
     # --- Stage 3: Robust Z-score fusion ---
     final_rows: RankedList = []
-    for name in midi_feats.keys():
+    for name in members:
         res = stage1_details[name]
         base = (
             cfg.fuse_w_joint * z_joint[name]
@@ -1030,6 +1078,7 @@ def rank_query_improved(
         "confirmed_modulation_paths": {
             name: res.confirmed_modulation_shifts for name, res in stage1_details.items()
         },
+        "best_template": best_template,
     }
     return final_rows, diagnostics
 
@@ -1043,11 +1092,16 @@ def analyze_timeline(
     min_confidence: float = 0.0,
     merge_adjacent: bool = True,
     pooled_fps: float = FPS / POOL,
+    groups: Optional[Mapping[str, str]] = None,
 ) -> List[TimelineSegment]:
-    """Identify which ZONE arrange plays across sliding time windows (for medleys/collabs)."""
+    """Identify which ZONE arrange plays across sliding time windows (for medleys/collabs).
+
+    With ``groups`` (template -> arrange label) each window ranks labels by their best template.
+    """
     cfg = cfg or ImprovedConfig()
     if not midi_feats:
         return []
+    members = group_members(list(midi_feats.keys()), groups)
 
     windows = slice_audio_windows_with_bounds(
         audio_feat,
@@ -1057,7 +1111,7 @@ def analyze_timeline(
         pooled_fps=pooled_fps,
     )
 
-    pen_joint, pen_mc = compute_hubness_penalties(midi_feats, cfg)
+    pen_joint, pen_mc = compute_hubness_penalties(midi_feats, cfg, groups)
     raw_segments: List[TimelineSegment] = []
     for st_sec, ed_sec, w_feat in windows:
         scored: List[Tuple[str, float, int]] = []
@@ -1072,6 +1126,12 @@ def analyze_timeline(
             )
             sim = 0.65 * (res.joint_score - pen_joint[name]) + 0.35 * (res.mel_con_score - pen_mc[name])
             scored.append((name, sim, res.joint_shift))
+        if groups:
+            t_best = {n: (sim, sh) for n, sim, sh in scored}
+            scored = []
+            for label, ms in members.items():
+                rep = max(ms, key=lambda n: t_best[n][0])
+                scored.append((label, t_best[rep][0], t_best[rep][1]))
         scored.sort(key=lambda x: x[1], reverse=True)
 
         med_sim = float(np.median([s for _, s, _ in scored]))

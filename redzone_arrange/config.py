@@ -73,8 +73,25 @@ def resolve_audio_paths(
 
 
 def resolve_midi_paths(midi_spec: Optional[str] = None) -> List[str]:
-    """Resolve MIDI file paths from a directory or glob pattern."""
+    """Resolve MIDI file paths from a directory or glob pattern.
+
+    A directory may hold MIDI files directly and/or one subfolder per arrange
+    (``<dir>/<LABEL>/*.mid``): every file in such a subfolder is a template of that arrange.
+    """
     spec = midi_spec or DEFAULT_MIDI_GLOB
     if os.path.isdir(spec):
-        return sorted(glob.glob(os.path.join(spec, "*.mid")))
+        return sorted(glob.glob(os.path.join(spec, "*.mid")) + glob.glob(os.path.join(spec, "*", "*.mid")))
     return sorted(glob.glob(spec))
+
+
+def candidate_key(path: str, midi_spec: Optional[str] = None) -> str:
+    """Template name: the path relative to the candidate directory ("LABEL/file.mid" or "file.mid")."""
+    spec = midi_spec or DEFAULT_MIDI_GLOB
+    if os.path.isdir(spec):
+        return os.path.relpath(path, spec).replace(os.sep, "/")
+    return os.path.basename(path)
+
+
+def candidate_label(key: str) -> str:
+    """Arrange label of a template: its subfolder name, or the file name for a flat candidate."""
+    return key.split("/", 1)[0] if "/" in key else key
