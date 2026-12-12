@@ -42,7 +42,7 @@ https://github.com/ajshooting/redzone-arrange/issues
 ### 2. Audio Processing
 The Extension accesses tab audio or microphone input **only** from when the user starts monitoring in the side panel until it stops. If the user turns on the auto-start setting ("パネルを開いたら自動で開始", off by default), opening the side panel from the toolbar icon also starts monitoring that tab's audio.
 
-- All audio processing (resampling, chroma extraction, and song matching against the bundled 52-track fingerprint database) runs **100% locally inside your browser** via AudioWorklet and Web Worker.
+- All audio processing (resampling, chroma extraction, and song matching against the bundled 168-track fingerprint database) runs **100% locally inside your browser** via AudioWorklet and Web Worker.
 - No audio, fingerprints, or identification results are ever transmitted to external servers.
 - Audio buffers are kept strictly in temporary memory and immediately discarded once identification completes.
 

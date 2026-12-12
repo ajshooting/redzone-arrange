@@ -2,7 +2,7 @@
  * Lightweight JS unit tests for the Chrome extension DSP & matcher (runs in macOS jsc).
  * Verifies:
  *   1. Multi-sample-rate resampling (48kHz, 44.1kHz, 96kHz, 16kHz -> 22050Hz) preserves exact pitch classes
- *   2. RZFP binary fingerprint parsing (52 tracks)
+ *   2. RZFP binary fingerprint parsing (every track valid, names unique)
  *   3. Stage 2 DTW silent-frame safety
  *   4. matchPartial & matchFinal recover a planted shifted song (+4 semitones) at Rank 1
  */
@@ -99,12 +99,13 @@ log("PASS: multi-sample-rate resampling (48k/44.1k/96k/22.05k/16k -> 22.05kHz)")
 // 2. RZFP binary loading
 const fpBuf = await readBinaryFile("extension/data/fingerprints.bin");
 const db = parseFingerprints(fpBuf);
-assert(db.tracks.length === 52, `expected 52 tracks, got ${db.tracks.length}`);
+assert(db.tracks.length >= 52, `expected at least the 52 original arranges, got ${db.tracks.length}`);
+assert(new Set(db.tracks.map((t) => t.name)).size === db.tracks.length, "track names must be unique");
 for (const tr of db.tracks) {
   assert(tr.frames > 20, `track ${tr.name} too short: ${tr.frames}`);
   assert(tr.weighted.length === 12 * tr.frames, "weighted length mismatch");
 }
-log("PASS: parseFingerprints (52 tracks valid)");
+log(`PASS: parseFingerprints (${db.tracks.length} tracks valid)`);
 
 // 3. DTW silent-frame safety
 const dummyT = 40;
@@ -310,15 +311,21 @@ log(`PASS: 3-modulation 6s JS recovery (${modTarget.name}, path=${JSON.stringify
 const { penJoint, penMc } = computeHubnessPenalties(db.tracks, DEFAULT_CONFIG);
 const hinaIdx = db.tracks.findIndex((t) => t.name === "HINA ZONE");
 const redIdx = db.tracks.findIndex((t) => t.name === "RED ZONE");
-const petanIdx = db.tracks.findIndex((t) => t.name === "PETAN ZONE");
-assert(hinaIdx >= 0 && redIdx >= 0 && petanIdx >= 0, "expected HINA/RED/PETAN in fingerprints");
+assert(hinaIdx >= 0 && redIdx >= 0, "expected HINA/RED in fingerprints");
 assert(db.tracks[hinaIdx].arpOverlap > 0.38, `expected HINA arpOverlap > 0.38, got ${db.tracks[hinaIdx].arpOverlap}`);
-assert(penMc[hinaIdx] > 0.05 && penMc[redIdx] < 0.01, `expected HINA hubness penalty > 0.05 & RED < 0.01, got ${penMc[hinaIdx]} vs ${penMc[redIdx]}`);
-assert(penMc[petanIdx] >= 0.015, `expected 24s PETAN length penalty >= 0.015, got ${penMc[petanIdx]}`);
+// The threshold is the 75th percentile of the loaded set, so the size of HINA's penalty depends on the set;
+// what must hold is that only high-overlap templates are penalised.
+assert(penMc[hinaIdx] > 0.02 && penMc[redIdx] < 0.01, `expected HINA hubness penalty > 0.02 & RED < 0.01, got ${penMc[hinaIdx]} vs ${penMc[redIdx]}`);
+// Length calibration: a template twice the median length gets ~hubnessLengthWeight, the others none extra
+const lensSorted = db.tracks.map((t) => t.frames).sort((a, b) => a - b);
+const medFrames = lensSorted[Math.floor(lensSorted.length / 2)];
+const longTracks = db.tracks.map((t, i) => (i === redIdx ? { ...t, frames: 2 * medFrames } : t));
+const { penMc: penLong } = computeHubnessPenalties(longTracks, DEFAULT_CONFIG);
+assert(penLong[redIdx] - penMc[redIdx] >= 0.015, `expected a 2x-long template to get a length penalty >= 0.015, got ${penLong[redIdx] - penMc[redIdx]}`);
 for (let i = 0; i < db.tracks.length; i++) {
   assert(penJoint[i] >= 0 && penMc[i] >= 0, "hubness penalty must be non-negative");
 }
-log(`PASS: one-sided hubness calibration (HINA penMc=${penMc[hinaIdx].toFixed(3)}, RED=${penMc[redIdx].toFixed(3)}, PETAN=${penMc[petanIdx].toFixed(3)})`);
+log(`PASS: one-sided hubness calibration (HINA penMc=${penMc[hinaIdx].toFixed(3)}, RED=${penMc[redIdx].toFixed(3)}, 2x-long RED=${penLong[redIdx].toFixed(3)})`);
 
 // 7. StreamingAudioExtractor parity with batch extractAudioFeaturesJS + non-destructive snapshots + rolling cap
 for (const sr of [48000, 44100]) {
@@ -493,7 +500,7 @@ log("PASS: StreamingAudioExtractor exact batch parity, non-destructive partial s
     );
   }
   for (const sdb of shardDbs) clearSessionCaches(sdb);
-  log("PASS: 4-shard parallel API bit-exact parity (all 52 ranks, shifts, paths & scores identical)");
+  log(`PASS: 4-shard parallel API bit-exact parity (all ${db.tracks.length} ranks, shifts, paths & scores identical)`);
 }
 
 // 10. Smooth PFA FFT exactness (N = 288, 320, 384, 576, 640, 768) vs direct DFT & round-trip

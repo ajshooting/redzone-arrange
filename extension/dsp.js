@@ -10,8 +10,8 @@
  *   3. Band-limited sliding-median HPSS (0..2500 Hz musical range)
  *   4. Semitone-spaced CQT-like chroma filterbanks:
  *        - all_corr:        C2..B6 harmonic CENS-style chroma (pooled 2x -> 21.5332 fps)
- *        - melody_corr:     G3..G6 pre-emphasized melody chroma (pooled 2x)
- *        - melody_contrast: 1.5s local-mean-subtracted melody chroma (chord/formant suppression)
+ *        - melody_corr:     C4..B6 pre-emphasized melody chroma (pooled 2x)
+ *        - melody_contrast: 0.75s local-mean-subtracted melody chroma (chord/formant suppression)
  *        - dtw_chroma:      Top-K=3 masked pooled chroma for fast Stage 2 DTW
  *
  * Also provides StreamingAudioExtractor for incremental chunk-by-chunk DSP inside worker.js,
@@ -832,8 +832,9 @@ function getStftAssets() {
 
   // C2 (MIDI 36, 65.4 Hz) .. B6 (MIDI 95, 1975.5 Hz)
   const bankAll = buildChromaFilterbank(36, 95, TARGET_SR, N_FFT, false);
-  // G3 (MIDI 55, 196.0 Hz) .. G6 (MIDI 91, 1568.0 Hz) with pre-emphasis
-  const bankMel = buildChromaFilterbank(55, 91, TARGET_SR, N_FFT, true);
+  // C4 (MIDI 60, 261.6 Hz) .. B6 (MIDI 95, 1975.5 Hz) with pre-emphasis: the lead melody register
+  // without the chord and bass partials below C4 (same band as the Python melody CQT)
+  const bankMel = buildChromaFilterbank(60, 95, TARGET_SR, N_FFT, true);
 
   const stftRe = new Float64Array(N_FFT);
   const stftIm = new Float64Array(N_FFT);
@@ -1313,7 +1314,7 @@ function centerFloorChroma(chroma, nFrames, alpha = 0.75) {
  * Shared post-projection feature assembly from raw harmonic chroma arrays
  * (rawCqt = bankAll linear, rawAll = bankAll CENS, rawMel = bankMel linear).
  */
-function finalizeFeaturesFromRawChroma(rawAll, rawMel, rawCqt, nFrames, durationSec, contrastSec = 1.5) {
+function finalizeFeaturesFromRawChroma(rawAll, rawMel, rawCqt, nFrames, durationSec, contrastSec = 0.75) {
   // 1. Full harmonic CENS-style chroma (all_corr)
   const smoothAll = uniformFilterTime(rawAll, nFrames, 5);
   const pooledAll = pool2d(normalizeFramewise(smoothAll, nFrames), nFrames, POOL);
@@ -1357,7 +1358,7 @@ function finalizeFeaturesFromRawChroma(rawAll, rawMel, rawCqt, nFrames, duration
  */
 export function extractAudioFeaturesJS(pcmMono, inputSr, opts = {}) {
   const useHpss = opts.useHpss !== false;
-  const contrastSec = opts.contrastSec ?? 1.5;
+  const contrastSec = opts.contrastSec ?? 0.75;
 
   const y = resampleToTarget(pcmMono, inputSr, TARGET_SR);
   const durationSec = y.length / TARGET_SR;
@@ -1385,7 +1386,7 @@ export function extractAudioFeaturesJS(pcmMono, inputSr, opts = {}) {
  * extractAudioFeaturesJS() numerically.
  */
 export class StreamingAudioExtractor {
-  constructor(inputSr, rollingMaxSec = 120, contrastSec = 1.5) {
+  constructor(inputSr, rollingMaxSec = 120, contrastSec = 0.75) {
     this.inputSr = inputSr || 48000;
     this.rollingMaxSec = Math.max(6, rollingMaxSec || 120);
     this.contrastSec = contrastSec;

@@ -418,7 +418,7 @@ def extract_midi_improved(
     fs: float = FPS,
     pool: int = POOL,
     track_weights: Optional[Dict[str, float]] = None,
-    contrast_sec: float = 1.5,
+    contrast_sec: float = 0.75,
 ) -> Optional[MidiImprovedFeatures]:
     """Extract track-balanced, melody-separated, and local-contrast MIDI features."""
     try:
@@ -492,7 +492,7 @@ def extract_audio_improved(
     hop_length: int = HOP_LENGTH,
     pool: int = POOL,
     top_k: int = TOP_K_PITCHES,
-    contrast_sec: float = 1.5,
+    contrast_sec: float = 0.75,
 ) -> AudioImprovedFeatures:
     """Extract harmonic CENS, melody-register CQT, local-contrast melody, and DTW chroma.
 
@@ -503,15 +503,16 @@ def extract_audio_improved(
     # 1. Full harmonic CENS (robust to timbre/arrangement variations)
     ch_all = librosa.feature.chroma_cens(y=y_h, sr=sr, hop_length=hop_length)
 
-    # 2. Melody-register CQT (G3..G6, matching Track 0 pitch register 63-76 + harmonics
-    #    while excluding sub-bass Track 3 and attenuating ultra-high arpeggios)
+    # 2. Melody-register CQT (C4..B6, the lead melody register 63-76 plus its harmonics).
+    #    Starting at C4 rather than G3 keeps chord and bass partials out of the melody cue;
+    #    on the 47-clip benchmark this lifted Top-3 / MRR with 167 candidate arranges.
     y_mel = librosa.effects.preemphasis(y_h)
     ch_mel_raw = librosa.feature.chroma_cqt(
         y=y_mel,
         sr=sr,
         hop_length=hop_length,
         bins_per_octave=36,
-        fmin=librosa.note_to_hz("G3"),
+        fmin=librosa.note_to_hz("C4"),
         n_octaves=3,
     )
     ch_mel_raw = np.nan_to_num(ch_mel_raw, nan=0.0)

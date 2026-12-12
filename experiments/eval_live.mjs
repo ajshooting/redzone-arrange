@@ -20,6 +20,7 @@
  * and v1.1.0 (before the session tempo) is:
  *   --set "partialRates=[0.94,1.0,1.06]" --set "liveTempoRates=[1.0]"
  *   node experiments/eval_live.mjs --tempo 1.06       # every clip played 6 % faster
+ *   node experiments/eval_live.mjs --contrast 1.5     # melody local-contrast window (s) of the audio side
  *
  * Needs node and ffmpeg (mp3s are decoded through a pipe; nothing is written to disk).
  * One full run takes a few minutes; separate configs can run in parallel shells.
@@ -34,7 +35,7 @@ import { DEFAULT_CONFIG, createLiveSmoother, createLiveTempo, matchPartialLive, 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 
 // ---- CLI ----
-const opts = { window: 10, step: 1, mod: false, medley: false, limit: Infinity, verbose: false, labels: false, tempo: 1, set: {} };
+const opts = { window: 10, step: 1, mod: false, medley: false, limit: Infinity, verbose: false, labels: false, tempo: 1, contrast: undefined, set: {} };
 for (let i = 2; i < process.argv.length; i++) {
   const a = process.argv[i];
   const next = () => process.argv[++i];
@@ -46,6 +47,7 @@ for (let i = 2; i < process.argv.length; i++) {
   else if (a === "--verbose") opts.verbose = true;
   else if (a === "--labels") opts.labels = true;
   else if (a === "--tempo") opts.tempo = Number(next());
+  else if (a === "--contrast") opts.contrast = Number(next());
   else if (a === "--set") {
     const [k, v] = next().split("=");
     opts.set[k] = v === "Infinity" ? Infinity : JSON.parse(v);
@@ -66,6 +68,7 @@ function inferLabel(fileName) {
   let best = null;
   for (const t of db.tracks) {
     const name = norm(t.name).trim();
+    if (!name) continue; // a name without ASCII letters (e.g. Japanese only) cannot be matched to a file name
     const words = name.split(" ");
     const zi = words.indexOf("ZONE");
     const core = zi > 0 ? words.slice(0, zi).join(" ") : name;
@@ -175,7 +178,7 @@ if (opts.medley) {
 let n = 0, top1 = 0, top3 = 0, rr = 0, flips = 0, flipDen = 0, ms = 0;
 const latencies = [];
 for (const [ci, clip] of clips.entries()) {
-  const ext = new StreamingAudioExtractor(TARGET_SR, 120);
+  const ext = new StreamingAudioExtractor(TARGET_SR, 120, opts.contrast);
   const smoother = createLiveSmoother(cfg);
   const tempo = createLiveTempo(cfg);
   const shiftAt = opts.mod ? modSchedule(1000 + ci, clip.pcm.length / TARGET_SR) : null;
