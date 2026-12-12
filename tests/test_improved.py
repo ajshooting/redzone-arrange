@@ -100,6 +100,22 @@ class TestImprovedMatcher(unittest.TestCase):
         self.assertIs(roles["arpeggio"], arp)
         self.assertIs(roles["bass"], bas)
 
+    def test_classify_midi_tracks_trusts_role_names(self) -> None:
+        """Canonical files name tracks after roles; a short high 'sub' line must not become the melody."""
+        pm = pretty_midi.PrettyMIDI(initial_tempo=165.0)
+        tracks = {}
+        for name, pitch, step, count in (("melody", 64, 0.25, 40), ("chord", 57, 1.0, 8), ("arpeggio", 84, 0.09, 96),
+                                          ("bass", 36, 0.18, 48), ("sub", 88, 1.0, 4)):
+            inst = pretty_midi.Instrument(program=0, name=name)
+            for i in range(count):
+                inst.notes.append(pretty_midi.Note(100, pitch + (i % 3), i * step, i * step + step * 0.9))
+            tracks[name] = inst
+        pm.instruments = list(tracks.values())
+        roles = classify_midi_tracks(pm)
+        self.assertEqual(set(roles), {"melody", "chord", "arpeggio", "bass"})
+        for role, inst in roles.items():
+            self.assertIs(inst, tracks[role])
+
     def test_local_contrast_suppresses_static_eq_and_slow_chords(self) -> None:
         n_frames = 96
         # Static vocal formant / drone bias on pitch classes 0 and 7

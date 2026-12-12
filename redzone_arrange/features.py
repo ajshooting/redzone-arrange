@@ -150,6 +150,13 @@ def classify_midi_tracks(pm: pretty_midi.PrettyMIDI) -> Dict[str, pretty_midi.In
     non_drum = [inst for inst in pm.instruments if not inst.is_drum and inst.notes]
     if not non_drum:
         return {}
+
+    # Files in the canonical format (redzone_arrange/midi_spec.py) name each track after its
+    # role; trust that and leave out extra lines such as "sub" instead of guessing.
+    named = {inst.name.strip().lower(): inst for inst in non_drum}
+    if "melody" in named:
+        return {r: named[r] for r in ("melody", "chord", "arpeggio", "bass") if r in named}
+
     if len(non_drum) == 1:
         return {"melody": non_drum[0]}
 
