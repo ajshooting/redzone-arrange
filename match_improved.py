@@ -142,6 +142,8 @@ def main() -> None:
     midi_names = sorted(set(groups.values()))
 
     t_q0 = time.perf_counter()
+    shared_stretched_cache = {}
+    shared_midi_fft_cache = {}
     for ap in audio_paths:
         q_name = os.path.basename(ap)
         y, _ = librosa.load(ap, sr=SR, mono=True, offset=max(args.start, 0.0), duration=duration)
@@ -156,6 +158,8 @@ def main() -> None:
                 hop_sec=args.hop_sec,
                 min_confidence=args.min_confidence,
                 groups=groups,
+                stretched_cache=shared_stretched_cache,
+                midi_fft_cache=shared_midi_fft_cache,
             )
             print("\n==================================================")
             print(f"Timeline: {q_name}")
@@ -168,7 +172,14 @@ def main() -> None:
                 )
             continue
 
-        ranked, diag = rank_query_improved(a_feat, midi_feats, cfg=cfg, groups=groups)
+        ranked, diag = rank_query_improved(
+            a_feat,
+            midi_feats,
+            cfg=cfg,
+            groups=groups,
+            stretched_cache=shared_stretched_cache,
+            midi_fft_cache=shared_midi_fft_cache,
+        )
         predictions[q_name] = ranked
 
         lb = infer_label(q_name, midi_names)

@@ -556,6 +556,51 @@ class TestImprovedMatcher(unittest.TestCase):
         self.assertGreater(pen_j["HIGH_ARP.mid"], 0.05)
         self.assertAlmostEqual(pen_mc["LONG_2X.mid"], 0.02, places=6)
 
+    def test_short_clip_loop_seam_recovery(self) -> None:
+        """Short clips straddling the 8-bar template loop seam must still rank #1."""
+        rng = np.random.default_rng(2028)
+        n_midi = 200
+        shared_backing = normalize_framewise(rng.random((12, n_midi)))
+        midi_feats = {
+            f"SONG_{i}.mid": _make_synthetic_song(rng, shared_backing, n_midi, melody_seed=600 + i)
+            for i in range(6)
+        }
+        target = midi_feats["SONG_3.mid"]
+        half = 80  # 160 frames (~8s at 20 fps) = last 80 + first 80 across loop seam, shifted -3
+        seam = lambda arr: np.roll(np.concatenate([arr[:, -half:], arr[:, :half]], axis=1), -3, axis=0)
+        af = AudioImprovedFeatures(
+            all_corr=seam(target.weighted_corr),
+            melody_corr=seam(target.melody_corr),
+            melody_contrast=seam(target.melody_contrast),
+            dtw_chroma=seam(target.weighted_dtw),
+        )
+        cfg = ImprovedConfig(rates=(1.0,), window_rates=(1.0,), stage2_topk=4)
+        ranked, _ = rank_query_improved(af, midi_feats, cfg=cfg, pooled_fps=20.0)
+        self.assertEqual(ranked[0][0], "SONG_3.mid")
+        self.assertEqual(ranked[0][2], -3)
+
+    def test_rolling_subseq_dtw_matches_librosa(self) -> None:
+        """Fast 3-row rolling subsequence DTW must match librosa.sequence.dtw closely."""
+        import librosa
+        from redzone_arrange.matching import subseq_dtw_score
+
+        rng = np.random.default_rng(99)
+        for ta, tm in [(45, 70), (90, 60)]:
+            a = normalize_framewise(rng.random((12, ta)))
+            m = normalize_framewise(rng.random((12, tm)))
+            got = subseq_dtw_score(a, m, shift=2)
+            shifted = np.roll(m, 2, axis=0)
+            x, y = (a, shifted) if ta <= tm else (shifted, a)
+            cost = np.clip(1.0 - (x.T @ y), 0.0, 2.0)
+            d, wp = librosa.sequence.dtw(
+                C=cost,
+                subseq=True,
+                step_sizes_sigma=np.array([[1, 1], [1, 2], [2, 1]]),
+                weights_add=np.array([0.0, 0.1, 0.1]),
+            )
+            ref = float(np.nanmin(d[-1, :])) / max(len(wp), 1)
+            self.assertAlmostEqual(got, ref, places=10)
+
 
 if __name__ == "__main__":
     unittest.main()

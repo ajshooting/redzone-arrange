@@ -12,14 +12,116 @@ from .config import SHIFT_RANGE, V3Config
 from .features import normalize_framewise
 
 
+_NUMBA_DTW_FN = None
+_NUMBA_DTW_CHECKED = False
+
+
+def _subseq_dtw_numpy(cost: np.ndarray) -> float:
+    """Exact 3-row rolling subsequence DTW matching librosa step sizes (1,1),(1,2),(2,1)."""
+    n, m = cost.shape
+    if n == 0 or m == 0:
+        return float("inf")
+    d_prev2 = np.full(m, np.inf, dtype=np.float64)
+    p_prev2 = np.zeros(m, dtype=np.int32)
+    d_prev1 = np.array(cost[0], dtype=np.float64, copy=True)
+    p_prev1 = np.ones(m, dtype=np.int32)
+    for i in range(1, n):
+        d_cur = np.full(m, np.inf, dtype=np.float64)
+        p_cur = np.ones(m, dtype=np.int32)
+        if m > 1:
+            d_cur[1:] = d_prev1[:-1]
+            p_cur[1:] = p_prev1[:-1] + 1
+        if m > 2:
+            v12 = d_prev1[:-2] + 0.1
+            mask = v12 < d_cur[2:]
+            d_cur[2:] = np.where(mask, v12, d_cur[2:])
+            p_cur[2:] = np.where(mask, p_prev1[:-2] + 1, p_cur[2:])
+        if i >= 2 and m > 1:
+            v21 = d_prev2[:-1] + 0.1
+            mask = v21 < d_cur[1:]
+            d_cur[1:] = np.where(mask, v21, d_cur[1:])
+            p_cur[1:] = np.where(mask, p_prev2[:-1] + 1, p_cur[1:])
+        d_cur += cost[i]
+        d_prev2, p_prev2 = d_prev1, p_prev1
+        d_prev1, p_prev1 = d_cur, p_cur
+    best_j = int(np.argmin(d_prev1))
+    val = float(d_prev1[best_j])
+    if not np.isfinite(val):
+        return float("inf")
+    return val / max(int(p_prev1[best_j]), 1)
+
+
+def _get_numba_subseq_dtw():
+    global _NUMBA_DTW_FN, _NUMBA_DTW_CHECKED
+    if _NUMBA_DTW_CHECKED:
+        return _NUMBA_DTW_FN
+    _NUMBA_DTW_CHECKED = True
+    try:
+        from numba import njit
+
+        @njit(cache=False)
+        def _subseq_dtw_rolling(cost: np.ndarray) -> float:
+            n, m = cost.shape
+            if n == 0 or m == 0:
+                return np.inf
+            d_prev2 = np.full(m, np.inf, dtype=np.float64)
+            p_prev2 = np.zeros(m, dtype=np.int32)
+            d_prev1 = np.empty(m, dtype=np.float64)
+            p_prev1 = np.empty(m, dtype=np.int32)
+            d_cur = np.empty(m, dtype=np.float64)
+            p_cur = np.empty(m, dtype=np.int32)
+            for j in range(m):
+                d_prev1[j] = cost[0, j]
+                p_prev1[j] = 1
+            for i in range(1, n):
+                d_cur[0] = np.inf
+                p_cur[0] = 1
+                has_p2 = i >= 2
+                for j in range(1, m):
+                    best = d_prev1[j - 1]
+                    blen = p_prev1[j - 1] + 1
+                    if j >= 2:
+                        v = d_prev1[j - 2] + 0.1
+                        if v < best:
+                            best = v
+                            blen = p_prev1[j - 2] + 1
+                    if has_p2:
+                        v = d_prev2[j - 1] + 0.1
+                        if v < best:
+                            best = v
+                            blen = p_prev2[j - 1] + 1
+                    d_cur[j] = best + cost[i, j]
+                    p_cur[j] = blen
+                d_prev2, d_prev1, d_cur = d_prev1, d_cur, d_prev2
+                p_prev2, p_prev1, p_cur = p_prev1, p_cur, p_prev2
+            best_end = np.inf
+            best_j = 0
+            for j in range(m):
+                if d_prev1[j] < best_end:
+                    best_end = d_prev1[j]
+                    best_j = j
+            if not np.isfinite(best_end):
+                return np.inf
+            return best_end / max(p_prev1[best_j], 1)
+
+        _NUMBA_DTW_FN = _subseq_dtw_rolling
+    except Exception:
+        _NUMBA_DTW_FN = None
+    return _NUMBA_DTW_FN
+
+
 def stretch_2d(x: np.ndarray, rate: float) -> np.ndarray:
     n_old = x.shape[1]
     n_new = max(8, int(round(n_old * rate)))
     if n_new == n_old:
         return x
-    old_idx = np.arange(n_old, dtype=np.float64)
-    new_idx = np.linspace(0, n_old - 1, n_new)
-    y = np.vstack([np.interp(new_idx, old_idx, row) for row in x])
+    if n_old <= 1:
+        return normalize_framewise(np.repeat(x, n_new, axis=1))
+    pos = np.linspace(0.0, float(n_old - 1), n_new, dtype=np.float64)
+    i0 = np.floor(pos).astype(np.intp)
+    i1 = np.minimum(i0 + 1, n_old - 1)
+    frac = pos - i0
+    y = x[:, i0] * (1.0 - frac) + x[:, i1] * frac
     return normalize_framewise(y)
 
 
@@ -43,7 +145,8 @@ def subseq_dtw_score(
     Uses an explicit L2-normalized cosine cost matrix ``C = 1 - X^T Y`` so
     occasional silent (all-zero) MIDI frames yield distance 1.0 instead of NaN.
     """
-    shifted = np.roll(chroma_midi, shift % 12, axis=0)
+    s = shift % 12
+    shifted = np.roll(chroma_midi, s, axis=0) if s != 0 else chroma_midi
     if chroma_audio.shape[1] <= shifted.shape[1]:
         x, y = chroma_audio, shifted
     else:
@@ -59,13 +162,11 @@ def subseq_dtw_score(
     cost = np.clip(1.0 - (x_u.T @ y_u), 0.0, 2.0)
 
     try:
-        d, wp = librosa.sequence.dtw(
-            C=cost,
-            subseq=True,
-            step_sizes_sigma=np.array([[1, 1], [1, 2], [2, 1]]),
-            weights_add=np.array([0.0, 0.1, 0.1]),
-        )
-        return float(np.nanmin(d[-1, :])) / max(len(wp), 1)
+        if cost.size >= 4000:
+            fn = _get_numba_subseq_dtw()
+            if fn is not None:
+                return float(fn(np.ascontiguousarray(cost, dtype=np.float64)))
+        return _subseq_dtw_numpy(cost)
     except Exception:
         return float("inf")
 

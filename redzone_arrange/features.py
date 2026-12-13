@@ -500,8 +500,22 @@ def extract_audio_improved(
     """
     y_h, _ = librosa.effects.hpss(y)
 
+    # Estimate tuning once and share the 7-octave harmonic CQT between CENS and DTW chroma.
+    tuning = float(librosa.estimate_tuning(y=y_h, sr=sr, bins_per_octave=36))
+    c_full = np.abs(
+        librosa.cqt(
+            y=y_h,
+            sr=sr,
+            hop_length=hop_length,
+            fmin=librosa.note_to_hz("C1"),
+            n_bins=7 * 36,
+            bins_per_octave=36,
+            tuning=tuning,
+        )
+    )
+
     # 1. Full harmonic CENS (robust to timbre/arrangement variations)
-    ch_all = librosa.feature.chroma_cens(y=y_h, sr=sr, hop_length=hop_length)
+    ch_all = librosa.feature.chroma_cens(C=c_full, sr=sr, hop_length=hop_length, bins_per_octave=36)
 
     # 2. Melody-register CQT (C4..B6, the lead melody register 63-76 plus its harmonics).
     #    Starting at C4 rather than G3 keeps chord and bass partials out of the melody cue;
@@ -514,11 +528,12 @@ def extract_audio_improved(
         bins_per_octave=36,
         fmin=librosa.note_to_hz("C4"),
         n_octaves=3,
+        tuning=tuning,
     )
     ch_mel_raw = np.nan_to_num(ch_mel_raw, nan=0.0)
 
     # 3. MY-BEST style Top-K masked full-band CQT chroma for Stage 2 DTW reranking
-    ch_cqt_full = librosa.feature.chroma_cqt(y=y_h, sr=sr, hop_length=hop_length)
+    ch_cqt_full = librosa.feature.chroma_cqt(C=c_full, sr=sr, hop_length=hop_length, bins_per_octave=36)
     ch_cqt_full = np.nan_to_num(ch_cqt_full, nan=0.0)
     dtw_chroma = frame_max_normalize(filter_top_k_chroma(ch_cqt_full, k=top_k))
 
