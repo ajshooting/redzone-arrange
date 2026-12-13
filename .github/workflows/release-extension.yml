@@ -47,9 +47,11 @@ jobs:
             fi
           fi
 
+          # A tag push uploads a draft; submit it from the developer dashboard, together with any
+          # store listing edits, so one review covers both. Manual runs choose the mode.
           PUBLISH_MODE="${{ inputs.publish_mode }}"
           if [[ -z "${PUBLISH_MODE}" ]]; then
-            PUBLISH_MODE="publish"
+            PUBLISH_MODE="draft"
           fi
           echo "publish_mode=${PUBLISH_MODE}" >> "$GITHUB_OUTPUT"
 
@@ -116,7 +118,7 @@ jobs:
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           else
             echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::CWS_SERVICE_ACCOUNT_JSON / CWS_PUBLISHER_ID / CWS_EXTENSION_ID が未設定のため Chrome Web Store への自動アップロードをスキップしました。初回手動申請後に Secrets を登録するとタグ push で自動更新されます。"
+            echo "::notice::CWS_SERVICE_ACCOUNT_JSON / CWS_PUBLISHER_ID / CWS_EXTENSION_ID が未設定のため Chrome Web Store への自動アップロードをスキップしました。初回手動申請後に Secrets を登録すると、タグ push で下書きとしてアップロードされます。"
           fi
 
       - name: Authenticate to Google Cloud (Chrome Web Store API v2)
