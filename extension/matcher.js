@@ -18,8 +18,10 @@ import {
   POOLED_FPS,
   fftPfaFromPreGathered,
   fftRadix2,
+  fftRadix2NoBitRev,
   fftSmooth,
   getPfaPlan,
+  getTwiddles,
   nextPow2,
   nextSmoothFft,
   normalizeFramewise,
@@ -62,6 +64,9 @@ export const DEFAULT_CONFIG = Object.freeze({
   // Live (partial) matching aligns each window against two back-to-back copies of the template
   // so windows straddling the loop seam (template end -> start) still match in one piece.
   partialLoopTemplates: true,
+  // Final matching also uses looped templates when the whole recording is shorter than one
+  // ~11.6 s 8-bar template loop so early-stopped recordings straddling a loop seam still match.
+  finalCircularMaxSec: 12.2,
   // Up to 7 Viterbi blocks (~1.5 s each) per live window so key changes inside it are tracked.
   partialMaxBlocks: 7,
   // Live windows longer than one template loop (~11.6 s) are judged as overlapping ~10 s
@@ -79,9 +84,9 @@ export const DEFAULT_CONFIG = Object.freeze({
   liveSwitchTauSec: 2.0,
   liveSnrGateLow: 2.4,
   liveSnrGateHigh: 4.0,
-  liveSnrMinGain: 0.15,
+  liveSnrMinGain: 0.05,
   liveSnrMaxGain: 1.6,
-  // Live Stage 1.5 fast banded circular DTW reranking on Stage 1 Top-K shortlist (~2ms 1-thread / ~0.6ms 4-worker)
+  // Live Stage 1.5 fast banded circular DTW reranking on Stage 1 Top-K shortlist (~2ms 1-thread / ~0.4ms 6-worker)
   liveDtwTopK: 10,
   liveDtwBand: 14,
   liveFuseWDtw: 0.15,
@@ -117,7 +122,11 @@ function getFftScratch(nFft) {
   let s = fftScratchCache.get(nFft);
   if (s) return s;
   const nFreq = (nFft >> 1) + 1;
+  const plan = getPfaPlan(nFft);
+  const tw = plan ? null : getTwiddles(nFft);
   s = {
+    plan,
+    tw,
     rowRe: new Float64Array(nFft),
     rowIm: new Float64Array(nFft),
     // Temporary pitch-major [12 * nFreq] used during 2-for-1 FFT before 12-pt pitch DFT
@@ -689,8 +698,8 @@ function getCachedAudioFft2D(audioFeat, nFft, nBlocks, isLong, cache) {
  * shared across all 52 tracks & tempo rates for long audio (ta > 512).
  * Uses `step=472` for 49/52 normal tracks (maxBl <= 40) and `step=432` for the 3 long tracks.
  */
-function getCachedAudioOverlapSaveChunks(audioFeat, cache, step = OS_STEP) {
-  const key = -step; // dedicated Overlap-Save cache slot per step
+function getCachedAudioOverlapSaveChunks(audioFeat, cache, step = OS_STEP, nFft = OS_NFFT) {
+  const key = -(nFft * 1024 + step); // dedicated Overlap-Save cache slot per (nFft, step)
   let chunks = cache.get(key);
   if (chunks) return chunks;
 
@@ -699,13 +708,13 @@ function getCachedAudioOverlapSaveChunks(audioFeat, cache, step = OS_STEP) {
   chunks = new Array(nChunks);
   for (let c = 0; c < nChunks; c++) {
     const start = c * step;
-    const len = Math.min(OS_NFFT, ta - start);
+    const len = Math.min(nFft, ta - start);
     chunks[c] = {
       start,
       len,
-      all: fftPitchRows2DHalf(audioFeat.allCorr, ta, OS_NFFT, start, len),
-      mel: fftPitchRows2DHalf(audioFeat.melodyCorr, ta, OS_NFFT, start, len),
-      con: fftPitchRows2DHalf(audioFeat.melodyContrast, ta, OS_NFFT, start, len),
+      all: fftPitchRows2DHalf(audioFeat.allCorr, ta, nFft, start, len),
+      mel: fftPitchRows2DHalf(audioFeat.melodyCorr, ta, nFft, start, len),
+      con: fftPitchRows2DHalf(audioFeat.melodyContrast, ta, nFft, start, len),
     };
   }
   cache.set(key, chunks);
@@ -718,8 +727,11 @@ function getCachedAudioOverlapSaveChunks(audioFeat, cache, step = OS_STEP) {
  * Allows exact circular block cross-correlation of any block of length `bl <= wrapPad + 1`
  * at smooth FFT sizes (e.g. N=288/320 instead of N=512/1024 for doubled 2-loop templates).
  */
-function getTrackCircularFft2D(st, wrapPad, nFft) {
-  const key = nFft * 128 + wrapPad;
+function getTrackCircularFft2D(st, wrapPad, nFft, wmN = 0, wcN = 0) {
+  const prescaled = wmN !== 0 || wcN !== 0;
+  const key = prescaled
+    ? `${nFft}:${wrapPad}:${Math.round(wmN * 1e4)}:${Math.round(wcN * 1e4)}`
+    : nFft * 128 + wrapPad;
   let hit = st.circFft2dCache.get(key);
   if (hit) return hit;
 
@@ -746,11 +758,19 @@ function getTrackCircularFft2D(st, wrapPad, nFft) {
   const wWrap = wrapCue(st.weighted);
   const mWrap = wrapCue(st.melody);
   const cWrap = wrapCue(st.contrast);
-  hit = {
-    all: fftPitchRows2DHalf(wWrap, wrapLen, nFft, 0, wrapLen),
-    mel: fftPitchRows2DHalf(mWrap, wrapLen, nFft, 0, wrapLen),
-    con: fftPitchRows2DHalf(cWrap, wrapLen, nFft, 0, wrapLen),
-  };
+  const all = fftPitchRows2DHalf(wWrap, wrapLen, nFft, 0, wrapLen);
+  const mel = fftPitchRows2DHalf(mWrap, wrapLen, nFft, 0, wrapLen);
+  const con = fftPitchRows2DHalf(cWrap, wrapLen, nFft, 0, wrapLen);
+  if (prescaled) {
+    const len = mel.re.length;
+    for (let i = 0; i < len; i++) {
+      mel.re[i] *= wmN;
+      mel.im[i] *= wmN;
+      con.re[i] *= wcN;
+      con.im[i] *= wcN;
+    }
+  }
+  hit = { all, mel, con, prescaled };
   st.circFft2dCache.set(key, hit);
   return hit;
 }
@@ -758,16 +778,28 @@ function getTrackCircularFft2D(st, wrapPad, nFft) {
 /**
  * Retrieve or compute session-cached full-track 2D half-spectrum FFT.
  */
-function getTrackFullFft2D(st, nFft) {
-  let hit = st.fullFft2dCache.get(nFft);
+function getTrackFullFft2D(st, nFft, wmN = 0, wcN = 0) {
+  const prescaled = wmN !== 0 || wcN !== 0;
+  const key = prescaled
+    ? `${nFft}:${Math.round(wmN * 1e4)}:${Math.round(wcN * 1e4)}`
+    : nFft;
+  let hit = st.fullFft2dCache.get(key);
   if (hit) return hit;
   const tm = st.frames;
-  hit = {
-    all: fftPitchRows2DHalf(st.weighted, tm, nFft, 0, tm),
-    mel: fftPitchRows2DHalf(st.melody, tm, nFft, 0, tm),
-    con: fftPitchRows2DHalf(st.contrast, tm, nFft, 0, tm),
-  };
-  st.fullFft2dCache.set(nFft, hit);
+  const all = fftPitchRows2DHalf(st.weighted, tm, nFft, 0, tm);
+  const mel = fftPitchRows2DHalf(st.melody, tm, nFft, 0, tm);
+  const con = fftPitchRows2DHalf(st.contrast, tm, nFft, 0, tm);
+  if (prescaled) {
+    const len = mel.re.length;
+    for (let i = 0; i < len; i++) {
+      mel.re[i] *= wmN;
+      mel.im[i] *= wmN;
+      con.re[i] *= wcN;
+      con.im[i] *= wcN;
+    }
+  }
+  hit = { all, mel, con, prescaled };
+  st.fullFft2dCache.set(key, hit);
   return hit;
 }
 
@@ -1134,41 +1166,33 @@ function correlate2dToShiftSpectra(
 
 /**
  * Pack Hermitian half-spectra `all[r]` and `mc[r]` into `Z = specAll + i * specMc`
- * and run a single unscaled inverse FFT (1/(12*nFft*bl) absorbed at output read).
+ * directly in bit-reversed / PFA-gathered order (zero intermediate zRe/zIm copy,
+ * zero branches, zero Map lookups) and run a single unscaled inverse FFT.
  */
-function packAndIfftShift(allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, rIdx, nFft, zRe, zIm) {
-  const half = nFft >> 1;
-  const nFreq = half + 1;
+function packAndIfftShift(allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, rIdx, nFft, zRe, zIm, plan = null, tw = null) {
+  const nFreq = (nFft >> 1) + 1;
   const off = rIdx * nFreq;
 
-  zRe[0] = allShiftRe[off];
-  zIm[0] = mcShiftRe[off];
-  zRe[half] = allShiftRe[off + half];
-  zIm[half] = mcShiftRe[off + half];
-
-  for (let k = 1; k < half; k++) {
-    const ar = allShiftRe[off + k];
-    const ai = allShiftIm[off + k];
-    const mr = mcShiftRe[off + k];
-    const mi = mcShiftIm[off + k];
-    zRe[k] = ar - mi;
-    zIm[k] = ai + mr;
-    const kn = nFft - k;
-    zRe[kn] = ar + mi;
-    zIm[kn] = mr - ai;
-  }
-
-  const plan = getPfaPlan(nFft);
-  if (plan) {
-    const { inBitRevMap, bufRe, bufIm } = plan;
+  const p = plan !== null ? plan : getPfaPlan(nFft);
+  if (p) {
+    const { hermIdx, hermSign, bufRe, bufIm } = p;
     for (let i = 0; i < nFft; i++) {
-      const idx = inBitRevMap[i];
-      bufRe[i] = zRe[idx];
-      bufIm[i] = zIm[idx];
+      const k = off + hermIdx[i];
+      const s = hermSign[i];
+      bufRe[i] = allShiftRe[k] - s * mcShiftIm[k];
+      bufIm[i] = s * allShiftIm[k] + mcShiftRe[k];
     }
-    fftPfaFromPreGathered(zRe, zIm, plan, true, true);
+    fftPfaFromPreGathered(zRe, zIm, p, true, true);
   } else {
-    fftRadix2(zRe, zIm, true, true);
+    const t = tw !== null ? tw : getTwiddles(nFft);
+    const { hermIdx, hermSign } = t;
+    for (let i = 0; i < nFft; i++) {
+      const k = off + hermIdx[i];
+      const s = hermSign[i];
+      zRe[i] = allShiftRe[k] - s * mcShiftIm[k];
+      zIm[i] = s * allShiftIm[k] + mcShiftRe[k];
+    }
+    fftRadix2NoBitRev(zRe, zIm, true, true, t);
   }
 }
 
@@ -1207,7 +1231,8 @@ function blockCorrFrom2DFfts(
   const allAcc = outScr.allAcc;
   if (needAllAcc) allAcc.fill(0, 0, allAccSize);
 
-  const { allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, zRe, zIm, shortBlk } = getFftScratch(nFft);
+  const { plan, tw, allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, zRe, zIm, shortBlk } = getFftScratch(nFft);
+  const prescaled = Boolean(longFft.prescaled);
 
   for (let q = 0; q < nBlocks; q++) {
     const s0 = edges[q];
@@ -1225,7 +1250,8 @@ function blockCorrFrom2DFfts(
       allShiftRe,
       allShiftIm,
       mcShiftRe,
-      mcShiftIm
+      mcShiftIm,
+      prescaled
     );
 
     for (let si = 0; si < nShifts; si++) {
@@ -1234,7 +1260,7 @@ function blockCorrFrom2DFfts(
       // midiShorter=false: sum_p L[p-r] S*[p] = sum_q L[q] S*[q+r] -> C[(12-r)%12]
       const rIdx = midiShorter ? r : (12 - r) % 12;
 
-      packAndIfftShift(allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, rIdx, nFft, zRe, zIm);
+      packAndIfftShift(allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, rIdx, nFft, zRe, zIm, plan, tw);
 
       const dstOff = qOff + si * nValid;
       if (needAllAcc) {
@@ -1296,7 +1322,7 @@ function blockCorrOverlapSave2D(audioChunks, shortTrackSt, edges, blens, nBlocks
   const allAcc = outScr.allAcc;
   if (needAllAcc) allAcc.fill(0, 0, allAccSize);
 
-  const { allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, zRe, zIm, shortBlk } = getFftScratch(OS_NFFT);
+  const { plan, tw, allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, zRe, zIm, shortBlk } = getFftScratch(OS_NFFT);
   const nChunks = audioChunks.length;
 
   for (let q = 0; q < nBlocks; q++) {
@@ -1354,7 +1380,7 @@ function blockCorrOverlapSave2D(audioChunks, shortTrackSt, edges, blens, nBlocks
 
       for (let si = 0; si < nShifts; si++) {
         const r = ((shifts[si] % 12) + 12) % 12;
-        packAndIfftShift(allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, r, OS_NFFT, zRe, zIm);
+        packAndIfftShift(allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, r, OS_NFFT, zRe, zIm, plan, tw);
 
         const dstOff = qOff + si * nValid + tDst0;
         if (needAllAcc) {
@@ -1541,8 +1567,6 @@ function blockCorrCircular2D(
   const F = st.frames;
   const wrapPad = maxBl <= 33 ? 32 : maxBl - 1;
   const nFft = nextSmoothFft(F + wrapPad);
-  const longFft = getTrackCircularFft2D(st, wrapPad, nFft);
-  const shortBlocks = getCachedAudioFft2D(audioFeat, nFft, nBlocks, false, audioFftCache).blocks;
 
   const shifts = cfg.shifts;
   const nShifts = shifts.length;
@@ -1554,6 +1578,9 @@ function blockCorrCircular2D(
   const invWSum = 1.0 / wSum;
   const wAll = cfg.wAll;
 
+  const longFft = getTrackCircularFft2D(st, wrapPad, nFft, wmN, wcN);
+  const shortBlocks = getCachedAudioFft2D(audioFeat, nFft, nBlocks, false, audioFftCache).blocks;
+
   const nValid = F;
   const totalSize = nBlocks * nShifts * nValid;
   const allAccSize = needAllAcc ? nShifts * nValid : 0;
@@ -1563,7 +1590,7 @@ function blockCorrCircular2D(
   const allAcc = outScr.allAcc;
   if (needAllAcc) allAcc.fill(0, 0, allAccSize);
 
-  const { allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, zRe, zIm } = getFftScratch(nFft);
+  const { plan, tw, allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, zRe, zIm } = getFftScratch(nFft);
 
   for (let q = 0; q < nBlocks; q++) {
     const s0 = edges[q];
@@ -1583,14 +1610,15 @@ function blockCorrCircular2D(
       allShiftRe,
       allShiftIm,
       mcShiftRe,
-      mcShiftIm
+      mcShiftIm,
+      true
     );
 
     for (let si = 0; si < nShifts; si++) {
       const r = ((shifts[si] % 12) + 12) % 12;
       const rIdx = (12 - r) % 12;
 
-      packAndIfftShift(allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, rIdx, nFft, zRe, zIm);
+      packAndIfftShift(allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, rIdx, nFft, zRe, zIm, plan, tw);
 
       const dstOff = qOff + si * nValid;
       if (needAllAcc) {
@@ -1711,7 +1739,8 @@ function blockCorrJointAndMc(
     return blockCorrFrom2DFfts(longFft, null, st, edges, blens, nBlocks, nValid, nFft, true, cfg, needAllAcc);
   }
 
-  const longFft = getTrackFullFft2D(st, nFft);
+  const wMcDenom = Math.max(cfg.wMel + cfg.wContrast, 1e-8);
+  const longFft = getTrackFullFft2D(st, nFft, cfg.wMel / wMcDenom, cfg.wContrast / wMcDenom);
   const shortBlocks = getCachedAudioFft2D(audioFeat, nFft, nBlocks, false, audioFftCache).blocks;
   return blockCorrFrom2DFfts(longFft, shortBlocks, null, edges, blens, nBlocks, nValid, nFft, false, cfg, needAllAcc);
 }
@@ -2052,6 +2081,327 @@ function segmentRobustScore(audioFeat, mStretched, shift, lag, midiShorter, cfg)
 /**
  * Evaluate a single (track, rate) pair and update best-tracking accumulator object.
  */
+const multiRateCorrScratch = {
+  nRates: 0,
+  caps: [],
+  eJoints: [],
+  eMcs: [],
+};
+
+function ensureMultiRateCorrScratch(nRates, sizes) {
+  while (multiRateCorrScratch.eJoints.length < nRates) {
+    multiRateCorrScratch.caps.push(0);
+    multiRateCorrScratch.eJoints.push(new Float32Array(0));
+    multiRateCorrScratch.eMcs.push(new Float32Array(0));
+  }
+  for (let ri = 0; ri < nRates; ri++) {
+    if (sizes[ri] > multiRateCorrScratch.caps[ri]) {
+      multiRateCorrScratch.caps[ri] = sizes[ri];
+      multiRateCorrScratch.eJoints[ri] = new Float32Array(sizes[ri]);
+      multiRateCorrScratch.eMcs[ri] = new Float32Array(sizes[ri]);
+    }
+  }
+  return multiRateCorrScratch;
+}
+
+/**
+ * Stretch a single audio feature object by `1 / rate` (mathematically equivalent to
+ * stretching all 168 MIDI templates by `rate`, while keeping every track at `rate = 1.0`
+ * so track block 2D-FFTs are computed ONCE across all candidate tempo rates).
+ */
+function getStretchedAudioFeat(audioFeat, rate, audioStretchCache) {
+  const key = Math.round(rate * 1000);
+  if (key === 1000) return audioFeat;
+  let hit = audioStretchCache.get(key);
+  if (hit) return hit;
+  const invRate = 1.0 / rate;
+  const a = stretch2d(audioFeat.allCorr, audioFeat.frames, invRate);
+  const m = stretch2d(audioFeat.melodyCorr, audioFeat.frames, invRate);
+  const c = stretch2d(audioFeat.melodyContrast, audioFeat.frames, invRate);
+  hit = {
+    allCorr: a.data,
+    melodyCorr: m.data,
+    melodyContrast: c.data,
+    dtwChroma: audioFeat.dtwChroma,
+    frames: a.frames,
+  };
+  audioStretchCache.set(key, hit);
+  return hit;
+}
+
+/**
+ * Compute single-block full-clip `all_corr` best shift lazily (only for Stage 2 shortlist tracks).
+ */
+function computeBestAllShift(audioFeat, track, rate, cfg, circular = false) {
+  const st = getStretchedTrack(track, rate || 1.0);
+  const ta = audioFeat.frames;
+  let mWeighted = st.weighted;
+  let tm = st.frames;
+  if (circular && ta <= tm) {
+    const dbl = new Float32Array(12 * tm * 2);
+    for (let p = 0; p < 12; p++) {
+      const sOff = p * tm;
+      const dOff = p * tm * 2;
+      dbl.set(st.weighted.subarray(sOff, sOff + tm), dOff);
+      dbl.set(st.weighted.subarray(sOff, sOff + tm), dOff + tm);
+    }
+    mWeighted = dbl;
+    tm = tm * 2;
+  }
+  const shortLen = Math.min(ta, tm);
+  const longLen = Math.max(ta, tm);
+  if (shortLen < 4 || cfg.shifts.length === 0) return 0;
+  const midiShorter = tm <= ta;
+  const nValid = circular && !midiShorter ? st.frames : longLen - shortLen + 1;
+  const nFft = nextSmoothFft(longLen);
+  const half = nFft >> 1;
+  const nFreq = half + 1;
+  const longAll = midiShorter
+    ? fftPitchRows2DHalf(audioFeat.allCorr, ta, nFft, 0, ta)
+    : fftPitchRows2DHalf(mWeighted, tm, nFft, 0, tm);
+  const shortAll = midiShorter
+    ? fftPitchRows2DHalf(mWeighted, tm, nFft, 0, tm)
+    : fftPitchRows2DHalf(audioFeat.allCorr, ta, nFft, 0, ta);
+
+  const { plan, tw, allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, zRe, zIm } = getFftScratch(nFft);
+  correlateSingleCue2d(longAll.re, longAll.im, shortAll.re, shortAll.im, half, nFreq, allShiftRe, allShiftIm);
+  mcShiftRe.fill(0);
+  mcShiftIm.fill(0);
+
+  let bestVal = -1e9;
+  let bestShift = cfg.shifts[0];
+  for (let si = 0; si < cfg.shifts.length; si++) {
+    const r = ((cfg.shifts[si] % 12) + 12) % 12;
+    const rIdx = midiShorter ? r : (12 - r) % 12;
+    packAndIfftShift(allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, rIdx, nFft, zRe, zIm, plan, tw);
+    for (let t = 0; t < nValid; t++) {
+      if (zRe[t] > bestVal) {
+        bestVal = zRe[t];
+        bestShift = cfg.shifts[si];
+      }
+    }
+  }
+  return bestShift;
+}
+
+/**
+ * Evaluate a single track (at rate=1.0) against multiple audio-stretched anchor rates in one pass:
+ * computes each track block's 2D-FFT and pre-scales (wmN, wcN) ONLY ONCE across all rates!
+ */
+function evalTrackMultiRateAudioStretched(
+  audioFeatsByR,
+  rates,
+  track,
+  cfg,
+  state,
+  audioFftCachesByR
+) {
+  const nRates = rates.length;
+  const st = getStretchedTrack(track, 1.0);
+  const tm = st.frames;
+  const shifts = cfg.shifts;
+  const nShifts = shifts.length;
+
+  let minTaR = Infinity;
+  let maxTaR = 0;
+  for (let ri = 0; ri < nRates; ri++) {
+    const taR = audioFeatsByR[ri].frames;
+    if (taR < minTaR) minTaR = taR;
+    if (taR > maxTaR) maxTaR = taR;
+  }
+
+  // Fallback to per-rate evaluation when audio is shorter than template or custom tiny shift set
+  if (nShifts <= 2 || tm > minTaR || tm < 4) {
+    for (let ri = 0; ri < nRates; ri++) {
+      evalRateIntoBest(
+        audioFeatsByR[ri],
+        track,
+        1.0,
+        cfg,
+        true,
+        audioFftCachesByR[ri],
+        null,
+        state,
+        false,
+        false,
+        true,
+        rates[ri]
+      );
+    }
+    return;
+  }
+
+  const nBlocks = chooseBlockCount(tm, cfg, null);
+  const edges = makeBlockEdges(tm, nBlocks);
+  const blens = new Int32Array(nBlocks);
+  let maxBl = 0;
+  for (let q = 0; q < nBlocks; q++) {
+    const bl = edges[q + 1] - edges[q];
+    blens[q] = bl;
+    if (bl > maxBl) maxBl = bl;
+  }
+
+  const wMcRaw = cfg.wMel + cfg.wContrast;
+  const wMcDenom = Math.max(wMcRaw, 1e-8);
+  const wmN = cfg.wMel / wMcDenom;
+  const wcN = cfg.wContrast / wMcDenom;
+  const wSum = Math.max(cfg.wAll + wMcRaw, 1e-8);
+  const invWSum = 1.0 / wSum;
+  const wAll = cfg.wAll;
+
+  const nValids = new Int32Array(nRates);
+  const sizes = new Int32Array(nRates);
+  for (let ri = 0; ri < nRates; ri++) {
+    nValids[ri] = audioFeatsByR[ri].frames - tm + 1;
+    sizes[ri] = nBlocks * nShifts * nValids[ri];
+  }
+  const scr = ensureMultiRateCorrScratch(nRates, sizes);
+  const eJoints = scr.eJoints;
+  const eMcs = scr.eMcs;
+
+  const useOverlapSave = maxTaR > OS_NFFT && maxBl <= OS_MAX_BL;
+  if (!useOverlapSave) {
+    const nFft = nextSmoothFft(maxTaR);
+    const nBins12 = ((nFft >> 1) + 1) * 12;
+    const audioFfts = new Array(nRates);
+    for (let ri = 0; ri < nRates; ri++) {
+      audioFfts[ri] = getCachedAudioFft2D(audioFeatsByR[ri], nFft, nBlocks, true, audioFftCachesByR[ri]);
+    }
+    const { plan, tw, allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, zRe, zIm, shortBlk } = getFftScratch(nFft);
+
+    for (let q = 0; q < nBlocks; q++) {
+      const s0 = edges[q];
+      const bl = blens[q];
+      const blk = fillTrackBlock2D(st, nFft, s0, bl, shortBlk);
+      const smRe = blk.mel.re, smIm = blk.mel.im, scRe = blk.con.re, scIm = blk.con.im;
+      for (let i = 0; i < nBins12; i++) {
+        smRe[i] *= wmN; smIm[i] *= wmN;
+        scRe[i] *= wcN; scIm[i] *= wcN;
+      }
+      const invB12 = 1.0 / (12.0 * nFft * Math.max(bl, 1));
+
+      for (let ri = 0; ri < nRates; ri++) {
+        const nValid = nValids[ri];
+        const eJoint = eJoints[ri];
+        const eMc = eMcs[ri];
+        const qOff = q * nShifts * nValid;
+        correlate2dToShiftSpectra(audioFfts[ri], blk, nFft, wmN, wcN, allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, true);
+
+        for (let si = 0; si < nShifts; si++) {
+          const r = ((shifts[si] % 12) + 12) % 12;
+          packAndIfftShift(allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, r, nFft, zRe, zIm, plan, tw);
+          const dstOff = qOff + si * nValid;
+          for (let t = 0; t < nValid; t++) {
+            let va = zRe[s0 + t] * invB12;
+            if (va > 1.0) va = 1.0; else if (va < -1.0) va = -1.0;
+            let vm = zIm[s0 + t] * invB12;
+            if (vm > 1.0) vm = 1.0; else if (vm < -1.0) vm = -1.0;
+            eMc[dstOff + t] = vm;
+            eJoint[dstOff + t] = (wAll * va + wMcRaw * vm) * invWSum;
+          }
+        }
+      }
+    }
+  } else {
+    const step = maxBl <= OS_MAX_BL_SHORT ? OS_STEP_SHORT : OS_STEP;
+    const chunksByR = new Array(nRates);
+    for (let ri = 0; ri < nRates; ri++) {
+      chunksByR[ri] = getCachedAudioOverlapSaveChunks(audioFeatsByR[ri], audioFftCachesByR[ri], step, OS_NFFT);
+    }
+    const { plan, tw, allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, zRe, zIm, shortBlk } = getFftScratch(OS_NFFT);
+    const nBins12 = ((OS_NFFT >> 1) + 1) * 12;
+
+    for (let q = 0; q < nBlocks; q++) {
+      const s0 = edges[q];
+      const bl = blens[q];
+      const blk = fillTrackBlock2D(st, OS_NFFT, s0, bl, shortBlk);
+      const smRe = blk.mel.re, smIm = blk.mel.im, scRe = blk.con.re, scIm = blk.con.im;
+      for (let i = 0; i < nBins12; i++) {
+        smRe[i] *= wmN; smIm[i] *= wmN;
+        scRe[i] *= wcN; scIm[i] *= wcN;
+      }
+      const invB12 = 1.0 / (12.0 * OS_NFFT * Math.max(bl, 1));
+
+      for (let ri = 0; ri < nRates; ri++) {
+        const nValid = nValids[ri];
+        const eJoint = eJoints[ri];
+        const eMc = eMcs[ri];
+        const qOff = q * nShifts * nValid;
+        const audioChunks = chunksByR[ri];
+        const nChunks = audioChunks.length;
+        const uStart = s0;
+        const uEnd = s0 + nValid - 1;
+        const cFirst = Math.floor(uStart / step);
+        const cLast = Math.min(nChunks - 1, Math.floor(uEnd / step));
+
+        for (let c = cFirst; c <= cLast; c++) {
+          const chunk = audioChunks[c];
+          const cStart = chunk.start;
+          const cEndExcl = cStart + step;
+          const gFrom = uStart > cStart ? uStart : cStart;
+          const gToExcl = uEnd + 1 < cEndExcl ? uEnd + 1 : cEndExcl;
+          const span = gToExcl - gFrom;
+          if (span <= 0) continue;
+
+          const tDst0 = gFrom - s0;
+          const localSrc0 = gFrom - cStart;
+          correlate2dToShiftSpectra(chunk, blk, OS_NFFT, wmN, wcN, allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, true);
+
+          for (let si = 0; si < nShifts; si++) {
+            const r = ((shifts[si] % 12) + 12) % 12;
+            packAndIfftShift(allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, r, OS_NFFT, zRe, zIm, plan, tw);
+            const dstOff = qOff + si * nValid + tDst0;
+            for (let j = 0; j < span; j++) {
+              let va = zRe[localSrc0 + j] * invB12;
+              if (va > 1.0) va = 1.0; else if (va < -1.0) va = -1.0;
+              let vm = zIm[localSrc0 + j] * invB12;
+              if (vm > 1.0) vm = 1.0; else if (vm < -1.0) vm = -1.0;
+              eMc[dstOff + j] = vm;
+              eJoint[dstOff + j] = (wAll * va + wMcRaw * vm) * invWSum;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Run exact All-Lag Block-Viterbi for each rate
+  const minGain = cfg.modulationDisplayMinGain ?? 0.035;
+  const minEmit = cfg.modulationDisplayMinEmit ?? 0.32;
+  for (let ri = 0; ri < nRates; ri++) {
+    const nValid = nValids[ri];
+    const vj = viterbiAllLags(
+      eJoints[ri],
+      nBlocks,
+      shifts,
+      nValid,
+      cfg.modulationPenalty,
+      nBlocks >= 3,
+      cfg.segmentRobustWeight,
+      true,
+      minGain,
+      minEmit
+    );
+    if (vj.score > state.bestJoint) {
+      state.bestJoint = vj.score;
+      state.bestJointShift = vj.dominantShift;
+      state.bestJointPath = vj.pathShifts;
+      state.bestConfirmedPath = vj.confirmedPath;
+      state.bestModGain = vj.modGain;
+      state.bestMidiShorter = true;
+      state.bestRate = rates[ri];
+      state.bestFixedLag = vj.bestLag;
+      if (nBlocks === 1) state.bestFixedRateObj = st;
+    }
+    const vmc = viterbiAllLags(eMcs[ri], nBlocks, shifts, nValid, cfg.modulationPenalty, false, 0.0, false);
+    if (vmc.score > state.bestMc) {
+      state.bestMc = vmc.score;
+      state.bestMcShift = vmc.dominantShift;
+      state.bestMcLag = vmc.bestLag;
+    }
+  }
+}
+
 function evalRateIntoBest(
   audioFeat,
   track,
@@ -2063,7 +2413,8 @@ function evalRateIntoBest(
   state,
   needAllShift = true,
   circular = false,
-  needMc = true
+  needMc = true,
+  recordRate = null
 ) {
   const st = getStretchedTrack(track, rate);
   const ta = audioFeat.frames;
@@ -2102,7 +2453,7 @@ function evalRateIntoBest(
     state.bestConfirmedPath = vj.confirmedPath;
     state.bestModGain = vj.modGain;
     state.bestMidiShorter = midiShorter;
-    state.bestRate = rate;
+    state.bestRate = recordRate !== null ? recordRate : rate;
     state.bestFixedLag = vj.bestLag;
     if (nBlocks === 1) state.bestFixedRateObj = st;
   }
@@ -2121,6 +2472,7 @@ function evalRateIntoBest(
     if (vmc.score > state.bestMc) {
       state.bestMc = vmc.score;
       state.bestMcShift = vmc.dominantShift;
+      state.bestMcLag = vmc.bestLag;
     }
   }
 
@@ -2157,8 +2509,9 @@ function createAlignmentState() {
     bestFixedRateObj: null,
     bestMc: -1e9,
     bestMcShift: 0,
+    bestMcLag: 0,
     bestAll: -1e9,
-    bestAllShift: 0,
+    bestAllShift: null,
   };
 }
 
@@ -2187,6 +2540,7 @@ function finalizeAlignmentState(audioFeat, state, cfg, useSegmentRobust) {
     jointShift: state.bestJointShift,
     melConScore: state.bestMc,
     melConShift: state.bestMcShift,
+    melConBestLag: state.bestMcLag,
     allShift: state.bestAllShift,
     modulationShifts: state.bestJointPath,
     confirmedShiftPath: state.bestConfirmedPath,
@@ -2909,6 +3263,16 @@ function collectStage2Shifts(res, radius, allowedSet) {
 }
 
 /**
+ * Extreme-value noise-floor shift for catalog size N relative to the N=52 calibration baseline.
+ * Under independent noise candidates, expected max(-Z) grows as sqrt(2 * ln(N)), adding
+ * +0.391 at N=168 and 0.0 for N<=52.
+ */
+const REF_EXTREME_Z_52 = Math.sqrt(2.0 * Math.log(52));
+function nAwareSnrShift(n) {
+  return n > 52 ? Math.sqrt(2.0 * Math.log(n)) - REF_EXTREME_Z_52 : 0.0;
+}
+
+/**
  * Convert lower-is-better fused Z-scores into intuitive 0..100 UI confidence bars.
  */
 function attachConfidence(ranked) {
@@ -2923,9 +3287,10 @@ function attachConfidence(ranked) {
     return e;
   });
 
-  // Scale by both Z-score separation and calibrated raw similarity so silence,
-  // noise, or arpeggio-only backing (similarity ~0.35-0.38 after No-Arp) stays low-confidence.
-  const absStrength = Math.max(0.0, Math.min(1.0, (-best - 0.8) / 3.2));
+  // Scale by both Z-score separation (adjusted for catalog size N) and calibrated raw similarity
+  // so silence, noise, or arpeggio-only backing stays low-confidence even with 168+ tracks.
+  const deltaN = nAwareSnrShift(ranked.length);
+  const absStrength = Math.max(0.0, Math.min(1.0, (-best - (0.8 + deltaN)) / 3.2));
   const bestSim = Number.isFinite(topSlice[0].similarity) ? topSlice[0].similarity : 0.0;
   const simGate = Math.max(0.25, Math.min(1.0, (bestSim - 0.30) / 0.16));
   const strength = absStrength * simGate;
@@ -3002,12 +3367,27 @@ export function matchPartial(audioFeat, db, cfg = DEFAULT_CONFIG, rate = null) {
  * (short enough for one looped match, or long enough for the unlooped whole-window match).
  * Sub-windows are laid out from the newest audio backwards so the latest ~10 s is always one.
  */
-export function liveSubWindowRanges(frames, cfg = DEFAULT_CONFIG) {
+export function liveSubWindowRanges(frames, cfg = DEFAULT_CONFIG, startFrame = 0) {
   const sub = Math.round(cfg.liveSubWindowSec * POOLED_FPS);
   const hop = Math.max(1, Math.round(cfg.liveSubWindowHopSec * POOLED_FPS));
   const maxFrames = Math.round(cfg.liveSubWindowMaxSec * POOLED_FPS);
   if (!(sub > 0) || frames <= sub + Math.round(0.5 * POOLED_FPS) || frames > maxFrames) return null;
   const ranges = [];
+  if (startFrame > 0) {
+    // Anchor older sub-windows to global multiples of `hop` so they remain identical across
+    // ~5s of successive updates and hit liveWinCache + liveDtwCache at 0 ms!
+    const gStart = startFrame;
+    const gNewest = gStart + frames - sub;
+    ranges.push([frames - sub, frames]);
+    const gFirst = Math.ceil(gStart / hop) * hop;
+    const gLast = Math.floor((gNewest - 1) / hop) * hop;
+    for (let g = gLast; g >= gFirst; g -= hop) {
+      const loc = g - gStart;
+      ranges.push([loc, loc + sub]);
+    }
+    if (ranges.length === 1) ranges.push([0, sub]);
+    return ranges;
+  }
   for (let s = frames - sub; s > 0; s -= hop) ranges.push([s, s + sub]);
   ranges.push([0, sub]);
   return ranges;
@@ -3044,11 +3424,9 @@ export function combineLiveSubWindows(rankedLists) {
  * Session tempo for live matching.
  *
  * All songs are scored at one shared rate. Every liveTempoProbeEverySec (or slower once
- * confidently locked) the best score reached at every candidate rate feeds a signal-weighted
- * exponential moving average with time constant liveTempoTauSec. A small linear length-bias
- * correction (`liveTempoRateSlope * (r - 1.0)`) cancels the higher extreme-value noise floor
- * of stretched templates (rate > 1.0), and 1.0 gets `liveTempoPrior` so noise never pulls
- * normal-speed sessions off 1.0.
+ * confidently locked) the best score reached at every candidate rate feeds an exponential
+ * moving average with time constant liveTempoTauSec, while 1.0 receives `liveTempoPrior`
+ * so noise never pulls normal-speed sessions off 1.0.
  */
 export function createLiveTempo(cfg = DEFAULT_CONFIG) {
   let rate = 1.0;
@@ -3161,15 +3539,41 @@ function getOrComputeAudioBlockFft(audioFeat, localStart, bl, nFft, blockFftCach
   return hit;
 }
 
-function computeAlignedCircularBlock(audioFeat, st, localStart, bl, gStart, cfg, blockFftCache) {
+const liveBlockScratch = {
+  cap: 0,
+  hJ: new Float32Array(0),
+  hM: new Float32Array(0),
+  tJ: new Float32Array(0),
+  tM: new Float32Array(0),
+};
+
+function ensureLiveBlockScratch(size) {
+  if (size > liveBlockScratch.cap) {
+    liveBlockScratch.cap = size;
+    liveBlockScratch.hJ = new Float32Array(size);
+    liveBlockScratch.hM = new Float32Array(size);
+    liveBlockScratch.tJ = new Float32Array(size);
+    liveBlockScratch.tM = new Float32Array(size);
+  }
+  return liveBlockScratch;
+}
+
+function computeAlignedCircularBlock(
+  audioFeat,
+  st,
+  localStart,
+  bl,
+  gStart,
+  cfg,
+  blockFftCache,
+  dstJoint = null,
+  dstMc = null
+) {
   const F = st.frames;
-  // Circular correlation of a bl-frame block needs wrapPad >= bl - 1:
-  //   wrapPad=16 for 16-frame cached units (265+16=281 <= 288 even at rate=1.06!)
-  //   wrapPad=38 for tail/head blocks up to 39 frames (250+38=288 exact!)
-  const wrapPad = bl <= 17 ? 16 : Math.max(38, bl - 1);
+  // Unified circular wrapPad: a single wrapPad=38 (250+38=288 exact!) serves BOTH 15f units
+  // and 18..39f tail/head blocks, cutting circFft2dCache RAM & cold-start FFTs in half.
+  const wrapPad = bl <= 39 ? 38 : Math.max(42, bl - 1);
   const nFft = nextSmoothFft(F + wrapPad);
-  const longFft = getTrackCircularFft2D(st, wrapPad, nFft);
-  const blk = getOrComputeAudioBlockFft(audioFeat, localStart, bl, nFft, blockFftCache);
 
   const shifts = cfg.shifts;
   const nShifts = shifts.length;
@@ -3182,47 +3586,78 @@ function computeAlignedCircularBlock(audioFeat, st, localStart, bl, gStart, cfg,
   const wAll = cfg.wAll;
   const invB12 = 1.0 / (12.0 * nFft * Math.max(bl, 1));
 
-  const { allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, zRe, zIm } = getFftScratch(nFft);
-  correlate2dToShiftSpectra(longFft, blk, nFft, wmN, wcN, allShiftRe, allShiftIm, mcShiftRe, mcShiftIm);
+  const longFft = getTrackCircularFft2D(st, wrapPad, nFft, wmN, wcN);
+  const blk = getOrComputeAudioBlockFft(audioFeat, localStart, bl, nFft, blockFftCache);
 
-  const eJoint = new Float32Array(nShifts * F);
-  const eMc = new Float32Array(nShifts * F);
+  const { plan, tw, allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, zRe, zIm } = getFftScratch(nFft);
+  correlate2dToShiftSpectra(longFft, blk, nFft, wmN, wcN, allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, true);
+
+  const eJoint = dstJoint || new Float32Array(nShifts * F);
+  const eMc = dstMc || new Float32Array(nShifts * F);
   const shiftMod = ((gStart % F) + F) % F;
   const split = F - shiftMod;
 
-  for (let si = 0; si < nShifts; si++) {
-    const r = ((shifts[si] % 12) + 12) % 12;
-    const rIdx = (12 - r) % 12;
-    packAndIfftShift(allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, rIdx, nFft, zRe, zIm);
+  if (nShifts === 12) {
+    // Store lag-major [phi * 12 + si] so register-only Viterbi reads 1 contiguous cache line per lag.
+    for (let si = 0; si < 12; si++) {
+      const r = ((shifts[si] % 12) + 12) % 12;
+      const rIdx = (12 - r) % 12;
+      packAndIfftShift(allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, rIdx, nFft, zRe, zIm, plan, tw);
 
-    const dstOff = si * F;
-    for (let phi = 0; phi < split; phi++) {
-      const u = phi + shiftMod;
-      let va = zRe[u] * invB12;
-      if (va > 1.0) va = 1.0; else if (va < -1.0) va = -1.0;
-      let vm = zIm[u] * invB12;
-      if (vm > 1.0) vm = 1.0; else if (vm < -1.0) vm = -1.0;
-      eMc[dstOff + phi] = vm;
-      eJoint[dstOff + phi] = (wAll * va + wMcRaw * vm) * invWSum;
+      for (let phi = 0, dst = si; phi < split; phi++, dst += 12) {
+        const u = phi + shiftMod;
+        let va = zRe[u] * invB12;
+        if (va > 1.0) va = 1.0; else if (va < -1.0) va = -1.0;
+        let vm = zIm[u] * invB12;
+        if (vm > 1.0) vm = 1.0; else if (vm < -1.0) vm = -1.0;
+        eMc[dst] = vm;
+        eJoint[dst] = (wAll * va + wMcRaw * vm) * invWSum;
+      }
+      for (let phi = split, dst = split * 12 + si; phi < F; phi++, dst += 12) {
+        const u = phi - split;
+        let va = zRe[u] * invB12;
+        if (va > 1.0) va = 1.0; else if (va < -1.0) va = -1.0;
+        let vm = zIm[u] * invB12;
+        if (vm > 1.0) vm = 1.0; else if (vm < -1.0) vm = -1.0;
+        eMc[dst] = vm;
+        eJoint[dst] = (wAll * va + wMcRaw * vm) * invWSum;
+      }
     }
-    for (let phi = split; phi < F; phi++) {
-      const u = phi - split;
-      let va = zRe[u] * invB12;
-      if (va > 1.0) va = 1.0; else if (va < -1.0) va = -1.0;
-      let vm = zIm[u] * invB12;
-      if (vm > 1.0) vm = 1.0; else if (vm < -1.0) vm = -1.0;
-      eMc[dstOff + phi] = vm;
-      eJoint[dstOff + phi] = (wAll * va + wMcRaw * vm) * invWSum;
+  } else {
+    for (let si = 0; si < nShifts; si++) {
+      const r = ((shifts[si] % 12) + 12) % 12;
+      const rIdx = (12 - r) % 12;
+      packAndIfftShift(allShiftRe, allShiftIm, mcShiftRe, mcShiftIm, rIdx, nFft, zRe, zIm, plan, tw);
+
+      const dstOff = si * F;
+      for (let phi = 0; phi < split; phi++) {
+        const u = phi + shiftMod;
+        let va = zRe[u] * invB12;
+        if (va > 1.0) va = 1.0; else if (va < -1.0) va = -1.0;
+        let vm = zIm[u] * invB12;
+        if (vm > 1.0) vm = 1.0; else if (vm < -1.0) vm = -1.0;
+        eMc[dstOff + phi] = vm;
+        eJoint[dstOff + phi] = (wAll * va + wMcRaw * vm) * invWSum;
+      }
+      for (let phi = split; phi < F; phi++) {
+        const u = phi - split;
+        let va = zRe[u] * invB12;
+        if (va > 1.0) va = 1.0; else if (va < -1.0) va = -1.0;
+        let vm = zIm[u] * invB12;
+        if (vm > 1.0) vm = 1.0; else if (vm < -1.0) vm = -1.0;
+        eMc[dstOff + phi] = vm;
+        eJoint[dstOff + phi] = (wAll * va + wMcRaw * vm) * invWSum;
+      }
     }
   }
   return { eJoint, eMc };
 }
 
 /**
- * Zero-copy 12-shift unrolled in-place Viterbi over single or paired pre-aligned Float32Array maps.
+ * Zero-copy lag-outer register-only 12-shift Viterbi over single or paired pre-aligned Float32Array maps.
  * Each block entry is `{ a: Float32Array, b: Float32Array|null, bl: number }`.
- * Block emissions are length-weighted (`wt_q = bl_q * nBlocks / totalLen`) so constant-key
- * scores are algebraically identical to uniform block partitioning regardless of head/tail lengths.
+ * When `nShifts === 12`, arrays are lag-major `[lag * 12 + si]` and all 12 DP states stay in CPU registers
+ * across all blocks (zero `dp` array memory traffic!).
  */
 function viterbiAlignedBlocks(
   blocks,
@@ -3238,14 +3673,103 @@ function viterbiAlignedBlocks(
   const nBlocks = blocks.length;
   const nShifts = shifts.length;
   const strideQ = nShifts * nValid;
-  const scr = ensureViterbiScratch(strideQ, nBlocks, nShifts, nValid, backtrack);
-  let dp = scr.dp;
 
   let totalBl = 0;
   for (let q = 0; q < nBlocks; q++) totalBl += blocks[q].bl;
   const wtScale = nBlocks / Math.max(totalBl, 1);
 
-  {
+  let bestTotal = -1e9;
+  let lastSi = 0;
+  let bestLag = 0;
+
+  if (nShifts === 12) {
+    const a0 = blocks[0].a;
+    const b0 = blocks[0].b;
+    const w0 = blocks[0].bl * wtScale;
+    const hw0 = 0.5 * w0;
+
+    // Pre-extract per-block references and weights out of the lag loop
+    const aArr = new Array(nBlocks);
+    const bArr = new Array(nBlocks);
+    const wArr = new Float64Array(nBlocks);
+    for (let q = 0; q < nBlocks; q++) {
+      aArr[q] = blocks[q].a;
+      bArr[q] = blocks[q].b;
+      wArr[q] = (blocks[q].b ? 0.5 : 1.0) * blocks[q].bl * wtScale;
+    }
+
+    for (let l = 0, o = 0; l < nValid; l++, o += 12) {
+      let d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10, d11;
+      if (b0) {
+        d0 = hw0 * (a0[o] + b0[o]); d1 = hw0 * (a0[o + 1] + b0[o + 1]);
+        d2 = hw0 * (a0[o + 2] + b0[o + 2]); d3 = hw0 * (a0[o + 3] + b0[o + 3]);
+        d4 = hw0 * (a0[o + 4] + b0[o + 4]); d5 = hw0 * (a0[o + 5] + b0[o + 5]);
+        d6 = hw0 * (a0[o + 6] + b0[o + 6]); d7 = hw0 * (a0[o + 7] + b0[o + 7]);
+        d8 = hw0 * (a0[o + 8] + b0[o + 8]); d9 = hw0 * (a0[o + 9] + b0[o + 9]);
+        d10 = hw0 * (a0[o + 10] + b0[o + 10]); d11 = hw0 * (a0[o + 11] + b0[o + 11]);
+      } else {
+        d0 = w0 * a0[o]; d1 = w0 * a0[o + 1]; d2 = w0 * a0[o + 2]; d3 = w0 * a0[o + 3];
+        d4 = w0 * a0[o + 4]; d5 = w0 * a0[o + 5]; d6 = w0 * a0[o + 6]; d7 = w0 * a0[o + 7];
+        d8 = w0 * a0[o + 8]; d9 = w0 * a0[o + 9]; d10 = w0 * a0[o + 10]; d11 = w0 * a0[o + 11];
+      }
+
+      for (let q = 1; q < nBlocks; q++) {
+        let m = d0;
+        if (d1 > m) m = d1; if (d2 > m) m = d2; if (d3 > m) m = d3;
+        if (d4 > m) m = d4; if (d5 > m) m = d5; if (d6 > m) m = d6;
+        if (d7 > m) m = d7; if (d8 > m) m = d8; if (d9 > m) m = d9;
+        if (d10 > m) m = d10; if (d11 > m) m = d11;
+        const jp = m - penalty;
+        const aq = aArr[q];
+        const bq = bArr[q];
+        const wq = wArr[q];
+        if (bq) {
+          d0 = wq * (aq[o] + bq[o]) + (d0 >= jp ? d0 : jp);
+          d1 = wq * (aq[o + 1] + bq[o + 1]) + (d1 >= jp ? d1 : jp);
+          d2 = wq * (aq[o + 2] + bq[o + 2]) + (d2 >= jp ? d2 : jp);
+          d3 = wq * (aq[o + 3] + bq[o + 3]) + (d3 >= jp ? d3 : jp);
+          d4 = wq * (aq[o + 4] + bq[o + 4]) + (d4 >= jp ? d4 : jp);
+          d5 = wq * (aq[o + 5] + bq[o + 5]) + (d5 >= jp ? d5 : jp);
+          d6 = wq * (aq[o + 6] + bq[o + 6]) + (d6 >= jp ? d6 : jp);
+          d7 = wq * (aq[o + 7] + bq[o + 7]) + (d7 >= jp ? d7 : jp);
+          d8 = wq * (aq[o + 8] + bq[o + 8]) + (d8 >= jp ? d8 : jp);
+          d9 = wq * (aq[o + 9] + bq[o + 9]) + (d9 >= jp ? d9 : jp);
+          d10 = wq * (aq[o + 10] + bq[o + 10]) + (d10 >= jp ? d10 : jp);
+          d11 = wq * (aq[o + 11] + bq[o + 11]) + (d11 >= jp ? d11 : jp);
+        } else {
+          d0 = wq * aq[o] + (d0 >= jp ? d0 : jp);
+          d1 = wq * aq[o + 1] + (d1 >= jp ? d1 : jp);
+          d2 = wq * aq[o + 2] + (d2 >= jp ? d2 : jp);
+          d3 = wq * aq[o + 3] + (d3 >= jp ? d3 : jp);
+          d4 = wq * aq[o + 4] + (d4 >= jp ? d4 : jp);
+          d5 = wq * aq[o + 5] + (d5 >= jp ? d5 : jp);
+          d6 = wq * aq[o + 6] + (d6 >= jp ? d6 : jp);
+          d7 = wq * aq[o + 7] + (d7 >= jp ? d7 : jp);
+          d8 = wq * aq[o + 8] + (d8 >= jp ? d8 : jp);
+          d9 = wq * aq[o + 9] + (d9 >= jp ? d9 : jp);
+          d10 = wq * aq[o + 10] + (d10 >= jp ? d10 : jp);
+          d11 = wq * aq[o + 11] + (d11 >= jp ? d11 : jp);
+        }
+      }
+
+      if (d0 > bestTotal) { bestTotal = d0; lastSi = 0; bestLag = l; }
+      if (d1 > bestTotal) { bestTotal = d1; lastSi = 1; bestLag = l; }
+      if (d2 > bestTotal) { bestTotal = d2; lastSi = 2; bestLag = l; }
+      if (d3 > bestTotal) { bestTotal = d3; lastSi = 3; bestLag = l; }
+      if (d4 > bestTotal) { bestTotal = d4; lastSi = 4; bestLag = l; }
+      if (d5 > bestTotal) { bestTotal = d5; lastSi = 5; bestLag = l; }
+      if (d6 > bestTotal) { bestTotal = d6; lastSi = 6; bestLag = l; }
+      if (d7 > bestTotal) { bestTotal = d7; lastSi = 7; bestLag = l; }
+      if (d8 > bestTotal) { bestTotal = d8; lastSi = 8; bestLag = l; }
+      if (d9 > bestTotal) { bestTotal = d9; lastSi = 9; bestLag = l; }
+      if (d10 > bestTotal) { bestTotal = d10; lastSi = 10; bestLag = l; }
+      if (d11 > bestTotal) { bestTotal = d11; lastSi = 11; bestLag = l; }
+    }
+  } else {
+    const scr = ensureViterbiScratch(strideQ, nBlocks, nShifts, nValid, backtrack);
+    let dp = scr.dp;
+    let nextDp = scr.nextDp;
+    const bestPrevVal = scr.bestPrevVal;
     const a0 = blocks[0].a;
     const b0 = blocks[0].b;
     const w0 = blocks[0].bl * wtScale;
@@ -3255,69 +3779,6 @@ function viterbiAlignedBlocks(
     } else {
       for (let i = 0; i < strideQ; i++) dp[i] = w0 * a0[i];
     }
-  }
-
-  if (nShifts === 12) {
-    const o1 = nValid, o2 = nValid * 2, o3 = nValid * 3, o4 = nValid * 4, o5 = nValid * 5;
-    const o6 = nValid * 6, o7 = nValid * 7, o8 = nValid * 8, o9 = nValid * 9, o10 = nValid * 10, o11 = nValid * 11;
-    for (let q = 1; q < nBlocks; q++) {
-      const aq = blocks[q].a;
-      const bq = blocks[q].b;
-      const wq = blocks[q].bl * wtScale;
-      if (bq) {
-        const hwq = 0.5 * wq;
-        for (let l = 0; l < nValid; l++) {
-          const d0 = dp[l], d1 = dp[o1 + l], d2 = dp[o2 + l], d3 = dp[o3 + l];
-          const d4 = dp[o4 + l], d5 = dp[o5 + l], d6 = dp[o6 + l], d7 = dp[o7 + l];
-          const d8 = dp[o8 + l], d9 = dp[o9 + l], d10 = dp[o10 + l], d11 = dp[o11 + l];
-          let m = d0;
-          if (d1 > m) m = d1; if (d2 > m) m = d2; if (d3 > m) m = d3;
-          if (d4 > m) m = d4; if (d5 > m) m = d5; if (d6 > m) m = d6;
-          if (d7 > m) m = d7; if (d8 > m) m = d8; if (d9 > m) m = d9;
-          if (d10 > m) m = d10; if (d11 > m) m = d11;
-          const jp = m - penalty;
-          dp[l] = hwq * (aq[l] + bq[l]) + (d0 >= jp ? d0 : jp);
-          dp[o1 + l] = hwq * (aq[o1 + l] + bq[o1 + l]) + (d1 >= jp ? d1 : jp);
-          dp[o2 + l] = hwq * (aq[o2 + l] + bq[o2 + l]) + (d2 >= jp ? d2 : jp);
-          dp[o3 + l] = hwq * (aq[o3 + l] + bq[o3 + l]) + (d3 >= jp ? d3 : jp);
-          dp[o4 + l] = hwq * (aq[o4 + l] + bq[o4 + l]) + (d4 >= jp ? d4 : jp);
-          dp[o5 + l] = hwq * (aq[o5 + l] + bq[o5 + l]) + (d5 >= jp ? d5 : jp);
-          dp[o6 + l] = hwq * (aq[o6 + l] + bq[o6 + l]) + (d6 >= jp ? d6 : jp);
-          dp[o7 + l] = hwq * (aq[o7 + l] + bq[o7 + l]) + (d7 >= jp ? d7 : jp);
-          dp[o8 + l] = hwq * (aq[o8 + l] + bq[o8 + l]) + (d8 >= jp ? d8 : jp);
-          dp[o9 + l] = hwq * (aq[o9 + l] + bq[o9 + l]) + (d9 >= jp ? d9 : jp);
-          dp[o10 + l] = hwq * (aq[o10 + l] + bq[o10 + l]) + (d10 >= jp ? d10 : jp);
-          dp[o11 + l] = hwq * (aq[o11 + l] + bq[o11 + l]) + (d11 >= jp ? d11 : jp);
-        }
-      } else {
-        for (let l = 0; l < nValid; l++) {
-          const d0 = dp[l], d1 = dp[o1 + l], d2 = dp[o2 + l], d3 = dp[o3 + l];
-          const d4 = dp[o4 + l], d5 = dp[o5 + l], d6 = dp[o6 + l], d7 = dp[o7 + l];
-          const d8 = dp[o8 + l], d9 = dp[o9 + l], d10 = dp[o10 + l], d11 = dp[o11 + l];
-          let m = d0;
-          if (d1 > m) m = d1; if (d2 > m) m = d2; if (d3 > m) m = d3;
-          if (d4 > m) m = d4; if (d5 > m) m = d5; if (d6 > m) m = d6;
-          if (d7 > m) m = d7; if (d8 > m) m = d8; if (d9 > m) m = d9;
-          if (d10 > m) m = d10; if (d11 > m) m = d11;
-          const jp = m - penalty;
-          dp[l] = wq * aq[l] + (d0 >= jp ? d0 : jp);
-          dp[o1 + l] = wq * aq[o1 + l] + (d1 >= jp ? d1 : jp);
-          dp[o2 + l] = wq * aq[o2 + l] + (d2 >= jp ? d2 : jp);
-          dp[o3 + l] = wq * aq[o3 + l] + (d3 >= jp ? d3 : jp);
-          dp[o4 + l] = wq * aq[o4 + l] + (d4 >= jp ? d4 : jp);
-          dp[o5 + l] = wq * aq[o5 + l] + (d5 >= jp ? d5 : jp);
-          dp[o6 + l] = wq * aq[o6 + l] + (d6 >= jp ? d6 : jp);
-          dp[o7 + l] = wq * aq[o7 + l] + (d7 >= jp ? d7 : jp);
-          dp[o8 + l] = wq * aq[o8 + l] + (d8 >= jp ? d8 : jp);
-          dp[o9 + l] = wq * aq[o9 + l] + (d9 >= jp ? d9 : jp);
-          dp[o10 + l] = wq * aq[o10 + l] + (d10 >= jp ? d10 : jp);
-          dp[o11 + l] = wq * aq[o11 + l] + (d11 >= jp ? d11 : jp);
-        }
-      }
-    }
-  } else {
-    let nextDp = scr.nextDp;
-    const bestPrevVal = scr.bestPrevVal;
     for (let q = 1; q < nBlocks; q++) {
       for (let l = 0; l < nValid; l++) bestPrevVal[l] = dp[l];
       for (let si = 1; si < nShifts; si++) {
@@ -3348,16 +3809,12 @@ function viterbiAlignedBlocks(
       }
       const tmp = dp; dp = nextDp; nextDp = tmp;
     }
-  }
-
-  let bestTotal = -1e9;
-  let lastSi = 0;
-  let bestLag = 0;
-  for (let si = 0; si < nShifts; si++) {
-    const sOff = si * nValid;
-    for (let lag = 0; lag < nValid; lag++) {
-      const v = dp[sOff + lag];
-      if (v > bestTotal) { bestTotal = v; lastSi = si; bestLag = lag; }
+    for (let si = 0; si < nShifts; si++) {
+      const sOff = si * nValid;
+      for (let lag = 0; lag < nValid; lag++) {
+        const v = dp[sOff + lag];
+        if (v > bestTotal) { bestTotal = v; lastSi = si; bestLag = lag; }
+      }
     }
   }
 
@@ -3366,8 +3823,10 @@ function viterbiAlignedBlocks(
     return { score: bestTotal / nBlocks, dominantShift: sh, bestLag, pathShifts: [sh], confirmedPath: [sh], modGain: 0.0 };
   }
 
+  const scr = ensureViterbiScratch(0, nBlocks, nShifts, 0, true);
+  const lagMajor = nShifts === 12;
   const rawEmitAt = (q, si) => {
-    const idx = si * nValid + bestLag;
+    const idx = lagMajor ? bestLag * 12 + si : si * nValid + bestLag;
     const bq = blocks[q].b;
     return bq ? 0.5 * (blocks[q].a[idx] + bq[idx]) : blocks[q].a[idx];
   };
@@ -3489,6 +3948,37 @@ function planLiveWindow7Blocks(audioFeat, localStart, localEnd, cfg) {
   if (len < 200 || len > 235 || !cfg.enableModulation || (cfg.partialMaxBlocks ?? 4) !== 7) return null;
 
   const U = LIVE_CACHE_UNIT; // 15 frames
+  const mkUnit = (u) => {
+    const gStart = u * U;
+    const lStart = gStart - W0;
+    return { u, gStart, lStart, bl: U, hash: hashAudioBlock(audioFeat, lStart, U) };
+  };
+
+  // Fast head-free 7-block layout: snap old left edge to a finalized 15f unit boundary
+  // so specs[0..5] (6 paired 30f blocks = 180f = 8.36s) are 100% cached, leaving ONLY
+  // the single newest tail block (18..35f) to correlate each tick (nearly 2x fewer FFTs!).
+  const uEndSnap = Math.min(Math.floor(S / U), Math.floor((ge - 18) / U));
+  const tailSnapBl = ge - uEndSnap * U;
+  const uStartSnap = uEndSnap - 12;
+  if (uStartSnap * U >= gs && tailSnapBl >= 18 && tailSnapBl <= 42) {
+    const specs = new Array(7);
+    let winHash = 0;
+    for (let q = 0; q < 6; q++) {
+      const ua = mkUnit(uStartSnap + q * 2);
+      const ub = mkUnit(uStartSnap + q * 2 + 1);
+      specs[q] = { kind: "pair", a: ua, b: ub };
+      if (ge <= S) winHash += (q + 2.0) * (ua.hash + ub.hash * 1.37);
+    }
+    const tailG = uEndSnap * U;
+    specs[6] = { kind: "single", gStart: tailG, lStart: tailG - W0, bl: tailSnapBl };
+    if (ge <= S) {
+      winHash += 9.7 * hashAudioBlock(audioFeat, tailG - W0, tailSnapBl);
+      return { finalizedKey: gs * 65536 + ge, winHash, specs, gs };
+    }
+    return { finalizedKey: -1, winHash: 0, specs, gs };
+  }
+
+  // Fallback when stableEndFrame lags more than ~35f behind ge: head + 5 pairs + tail
   const midLen = 10 * U; // 150 frames (5 paired 30-frame blocks)
   const targetEdge = (len - midLen) * 0.5; // ~32.5f for len=215
   let u0 = Math.round((gs + targetEdge) / U);
@@ -3500,12 +3990,6 @@ function planLiveWindow7Blocks(audioFeat, localStart, localEnd, cfg) {
   const headBl = midStartG - gs;
   const tailBl = ge - midEndG;
   if (headBl < 18 || headBl > 42 || tailBl < 18 || tailBl > 42) return null;
-
-  const mkUnit = (u) => {
-    const gStart = u * U;
-    const lStart = gStart - W0;
-    return { u, gStart, lStart, bl: U, hash: hashAudioBlock(audioFeat, lStart, U) };
-  };
 
   const specs = new Array(7);
   specs[0] = { kind: "single", gStart: gs, lStart: localStart, bl: headBl };
@@ -3520,9 +4004,9 @@ function planLiveWindow7Blocks(audioFeat, localStart, localEnd, cfg) {
 
   if (ge <= S) {
     winHash += hashAudioBlock(audioFeat, localStart, headBl) + 9.7 * hashAudioBlock(audioFeat, midEndG - W0, tailBl);
-    return { finalizedKey: gs * 65536 + ge, winHash, specs };
+    return { finalizedKey: gs * 65536 + ge, winHash, specs, gs };
   }
-  return { finalizedKey: -1, winHash: 0, specs };
+  return { finalizedKey: -1, winHash: 0, specs, gs };
 }
 
 /**
@@ -3614,6 +4098,7 @@ export function evalLiveShardWindows(audioFeat, shardTracks, penJoint, penMc, cf
       const nB = specs.length;
       const jBlocks = new Array(nB);
       const mBlocks = new Array(nB);
+      const bScr = ensureLiveBlockScratch(cfg.shifts.length * F);
       for (let q = 0; q < nB; q++) {
         const sp = specs[q];
         if (sp.kind === "pair") {
@@ -3623,7 +4108,9 @@ export function evalLiveShardWindows(audioFeat, shardTracks, penJoint, penMc, cf
           jBlocks[q] = { a: ua.eJoint, b: ub.eJoint, bl: pairBl };
           mBlocks[q] = { a: ua.eMc, b: ub.eMc, bl: pairBl };
         } else {
-          const comp = computeAlignedCircularBlock(audioFeat, st, sp.lStart, sp.bl, sp.gStart, cfg, blockFftCache);
+          const dstJ = q === 0 ? bScr.hJ : bScr.tJ;
+          const dstM = q === 0 ? bScr.hM : bScr.tM;
+          const comp = computeAlignedCircularBlock(audioFeat, st, sp.lStart, sp.bl, sp.gStart, cfg, blockFftCache, dstJ, dstM);
           jBlocks[q] = { a: comp.eJoint, b: null, bl: sp.bl };
           mBlocks[q] = { a: comp.eMc, b: null, bl: sp.bl };
         }
@@ -3651,7 +4138,8 @@ export function evalLiveShardWindows(audioFeat, shardTracks, penJoint, penMc, cf
         minGain,
         minEmit
       );
-      const startLag = ((vj.bestLag + specs[0].gStart) % F + F) % F;
+      const startLag = ((vj.bestLag + plan.gs) % F + F) % F;
+      const mcStartLag = ((vmc.bestLag + plan.gs) % F + F) % F;
       const item = {
         globalIdx: gIdx,
         jointRaw: vj.score - penJoint[gIdx],
@@ -3660,6 +4148,7 @@ export function evalLiveShardWindows(audioFeat, shardTracks, penJoint, penMc, cf
         melConShift: vmc.dominantShift,
         confirmedShiftPath: vj.confirmedPath,
         bestLag: startLag,
+        mcBestLag: mcStartLag,
         pathShifts: vj.pathShifts,
         rate: rVal,
         circular: true,
@@ -3680,7 +4169,10 @@ export function evalLiveShardWindows(audioFeat, shardTracks, penJoint, penMc, cf
   return itemsPerWindow;
 }
 
-/** The probe input for one live update: Top-3 when confidently locked, Top-10 while searching. */
+/** The probe input for one live update: Top-3 when confidently locked, Top-10 while searching.
+ *  When tempo has already moved to the boundary of liveTempoRates (<=0.94 or >=1.06), adaptively
+ *  extends the probe grid to 0.88..0.91 or 1.09..1.12 with zero extra cost on normal-speed clips.
+ */
 export function liveTempoProbePlan(ranked, tracksMeta, rate, cfg = DEFAULT_CONFIG) {
   const idxOf = new Map(tracksMeta.map((t, i) => [t.filename, i]));
   const topConf = ranked[0]?.confidence ?? 0;
@@ -3689,7 +4181,17 @@ export function liveTempoProbePlan(ranked, tracksMeta, rate, cfg = DEFAULT_CONFI
   const idxs = ranked.slice(0, k).map((r) => idxOf.get(r.filename));
   let top = -Infinity;
   for (const r of ranked) if (r.similarity > top) top = r.similarity;
-  return { idxs, rates: cfg.liveTempoRates.filter((r) => r !== rate), currentTop: top };
+  const baseRates = cfg.liveTempoRates ? [...cfg.liveTempoRates] : [];
+  if (baseRates.length > 1) {
+    const minR = Math.min(...baseRates);
+    const maxR = Math.max(...baseRates);
+    if (rate <= minR + 0.005 && minR > 0.89) {
+      baseRates.push(0.88, 0.91);
+    } else if (rate >= maxR - 0.005 && maxR < 1.11) {
+      baseRates.push(1.09, 1.12);
+    }
+  }
+  return { idxs, rates: baseRates.filter((r) => Math.abs(r - rate) > 1e-4), currentTop: top };
 }
 
 /**
@@ -3874,7 +4376,9 @@ export function selectLiveDtwShortlist(tracksMeta, shardItemLists, cfg = DEFAULT
       return {
         globalIdx: idx,
         bestLag: it.bestLag ?? 0,
+        mcBestLag: it.mcBestLag ?? it.bestLag ?? 0,
         jointShift: it.jointShift,
+        melConShift: it.melConShift ?? it.jointShift,
         pathShifts: it.pathShifts || null,
         rate: it.rate ?? 1.0,
         circular: !!it.circular,
@@ -4042,7 +4546,7 @@ export function mergeLiveWindowWithDtw(tracksMeta, s1State, dtwItemLists, cfg = 
 
 export function matchPartialLive(audioFeat, db, cfg = DEFAULT_CONFIG, tempo = null, tSec = 0) {
   if (!liveTempoEnabled(cfg)) tempo = null; // fall back to cfg.partialRates for every song
-  const ranges = liveSubWindowRanges(audioFeat.frames, cfg);
+  const ranges = liveSubWindowRanges(audioFeat.frames, cfg, audioFeat.startFrame || 0);
   const { penJoint, penMc } = computeHubnessPenalties(db.tracks, cfg);
   const scoreAt = (rate) => {
     const perWin = evalLiveShardWindows(audioFeat, db.tracks, penJoint, penMc, cfg, rate, ranges);
@@ -4110,13 +4614,15 @@ export function createLiveSmoother(cfg = DEFAULT_CONFIG) {
         if (ev < minEv) minEv = ev;
       }
 
-      // SNR-gated observation precision: down-weight pure noise breaks/outros while keeping
-      // full/boosted precision on clear song hits so established locks survive breaks and
-      // real medley switches still react rapidly.
+      // N-aware SNR-gated observation precision: scales noise threshold by sqrt(2 ln N)
+      // relative to the 52-track calibration baseline so larger catalogs (e.g. 168 tracks)
+      // do not let pure-noise breaks overwrite established HMM locks, while keeping
+      // medley switch hazard (`pSwitch`) full-speed for rapid transitions.
       const peakZ = -minEv;
-      const zLo = cfg.liveSnrGateLow ?? 2.4;
-      const zHi = cfg.liveSnrGateHigh ?? 4.0;
-      const minG = cfg.liveSnrMinGain ?? 0.15;
+      const deltaN = nAwareSnrShift(n);
+      const zLo = (cfg.liveSnrGateLow ?? 2.4) + deltaN;
+      const zHi = (cfg.liveSnrGateHigh ?? 4.0) + deltaN;
+      const minG = cfg.liveSnrMinGain ?? 0.05;
       const maxG = cfg.liveSnrMaxGain ?? 1.6;
       const snrT = zHi > zLo ? Math.min(1.0, Math.max(0.0, (peakZ - zLo) / (zHi - zLo))) : 1.0;
       const beta = liveBetaForStep(cfg, dt) * (minG + (maxG - minG) * snrT);
@@ -4148,288 +4654,36 @@ export function matchFinal(audioFeat, db, cfg = DEFAULT_CONFIG, onProgress = nul
   const tracks = db.tracks;
   const n = tracks.length;
   if (n === 0) return [];
+  for (let i = 0; i < n; i++) {
+    if (tracks[i].globalIdx === undefined) tracks[i].globalIdx = i;
+  }
 
   const notify = typeof onProgress === "function" ? onProgress : null;
   if (notify) notify("全体照合中…", 20);
 
-  // Stage 1: 2-pass coarse-to-fine All-Lag Block-Viterbi alignment:
-  //   Pass 1a: all 52 tracks at 3 anchor rates [0.92, 1.00, 1.08]
-  //   Pass 1b: top-24 tracks refined at immediate neighbor rates (bestAnchor +/- 0.04)
   const { penJoint, penMc } = computeHubnessPenalties(tracks, cfg);
-  const jointRaw = new Float64Array(n);
-  const mcRaw = new Float64Array(n);
-  const details = new Array(n);
-  const audioFftCache = new Map();
+  const s1a = evalStage1aShard(audioFeat, tracks, penJoint, penMc, cfg);
+  const refineTargets = selectStage1RefineTargets([s1a.coarseItems], n, cfg);
 
-  if (cfg.anchorRates && cfg.anchorRates.length >= 3 && cfg.rates.length > cfg.anchorRates.length) {
-    const states = new Array(n);
-    const coarseScore = new Array(n);
-    for (let i = 0; i < n; i++) {
-      const st = createAlignmentState();
-      for (let ri = 0; ri < cfg.anchorRates.length; ri++) {
-        evalRateIntoBest(audioFeat, tracks[i], cfg.anchorRates[ri], cfg, true, audioFftCache, null, st, true);
-      }
-      states[i] = st;
-      coarseScore[i] = [i, 0.65 * (st.bestJoint - penJoint[i]) + 0.35 * (st.bestMc - penMc[i])];
-    }
-    coarseScore.sort((a, b) => b[1] - a[1]);
+  if (notify && refineTargets.length > 0) notify("上位候補のテンポ微調整中…", 42);
+  const s1b = evalStage1bRefineShard(audioFeat, tracks, s1a, refineTargets, penJoint, penMc, cfg);
 
-    if (notify) notify("上位候補のテンポ微調整中…", 42);
-    const refineK = Math.min(n, cfg.stage1RefineTopK || 24);
-    const anchorSet = new Set(cfg.anchorRates.map((r) => Math.round(r * 1000)));
-    const step = cfg.rateStep || 0.04;
-    const minR = cfg.rates[0];
-    const maxR = cfg.rates[cfg.rates.length - 1];
-
-    for (let k = 0; k < refineK; k++) {
-      const idx = coarseScore[k][0];
-      const st = states[idx];
-      const center = st.bestRate;
-      for (const cand of [center - step, center + step]) {
-        const rounded = Math.round(cand * 100) / 100;
-        const key = Math.round(rounded * 1000);
-        if (rounded >= minR - 1e-4 && rounded <= maxR + 1e-4 && !anchorSet.has(key)) {
-          evalRateIntoBest(audioFeat, tracks[idx], rounded, cfg, true, audioFftCache, null, st, true);
-        }
-      }
-    }
-
-    for (let i = 0; i < n; i++) {
-      const res = finalizeAlignmentState(audioFeat, states[i], cfg, true);
-      details[i] = res;
-      jointRaw[i] = res.jointScore - penJoint[i];
-      mcRaw[i] = res.melConScore - penMc[i];
-    }
-  } else {
-    for (let i = 0; i < n; i++) {
-      const res = jointCorrDetails(audioFeat, tracks[i], cfg, cfg.rates, true, audioFftCache, null, true);
-      details[i] = res;
-      jointRaw[i] = res.jointScore - penJoint[i];
-      mcRaw[i] = res.melConScore - penMc[i];
-    }
-  }
-
-  // Stage 1b: Fast inverted-loop multi-window RRF + peak-window excess
-  const useMultiWin =
-    audioFeat.frames >= Math.floor(Math.max(16, Math.round(cfg.windowSec * POOLED_FPS)) * 1.25) &&
-    (cfg.fuseWWindow > 0 || cfg.fuseWPeakWindow > 0);
-
-  let zWin;
-  let zPeak;
+  const useMultiWin = shouldUseMultiWindow(audioFeat, cfg);
+  let winResults = null;
   if (useMultiWin) {
     if (notify) notify("区間別クロスチェック中…", 58);
-    const { votes, peakExcess } = windowVoteAndPeak(audioFeat, tracks, cfg, penJoint, penMc, details);
-    zWin = robustZScoreArray(votes, true);
-    zPeak = robustZScoreArray(peakExcess, true);
-  } else {
-    zWin = new Float64Array(n);
-    zPeak = new Float64Array(n);
+    winResults = [evalWindowShard(audioFeat, tracks, s1b.detailsByIdx, penJoint, penMc, cfg)];
   }
 
-  const zJoint = robustZScoreArray(jointRaw, true);
-  const zMc = robustZScoreArray(mcRaw, true);
+  const stage1Merged = mergeStage1AndSelectShortlist(tracks, [s1b.items], winResults, useMultiWin, cfg);
 
-  const wWinEff = useMultiWin ? cfg.fuseWWindow : 0.0;
-  const wPeakEff = useMultiWin ? cfg.fuseWPeakWindow : 0.0;
-  const s1Denom = Math.max(cfg.fuseWJoint + cfg.fuseWMelCon + wWinEff + wPeakEff, 1e-8);
-
-  const preOrder = [];
-  for (let i = 0; i < n; i++) {
-    const s1 =
-      (cfg.fuseWJoint * zJoint[i] +
-        cfg.fuseWMelCon * zMc[i] +
-        wWinEff * zWin[i] +
-        wPeakEff * zPeak[i]) /
-      s1Denom;
-    preOrder.push([i, s1]);
-  }
-  preOrder.sort((a, b) => a[1] - b[1]);
-  const shortlist = preOrder.slice(0, Math.min(cfg.stage2TopK, n)).map((x) => x[0]);
-
-  // Stage 2: Targeted multi-shift + de-modulated 2-cue sparse rolling DTW on top-K shortlist
-  const dtwMap = new Map();
-  const dtwConMap = new Map();
-  const dtwShiftMap = new Map();
-  const allowedSet = new Set(cfg.shifts);
-
-  if (shortlist.length > 0 && (cfg.fuseWDtw > 0 || cfg.fuseWDtwContrast > 0)) {
+  let dtwItemLists = [];
+  if (stage1Merged.shortlist.length > 0 && (cfg.fuseWDtw > 0 || cfg.fuseWDtwContrast > 0)) {
     if (notify) notify("上位候補を詳細DTW検証中…", 82);
-    const dtwVals = [];
-    const dtwConVals = [];
-    const ta = audioFeat.frames;
-
-    // Prepare audio representations lazily at most ONCE across all shortlist tracks & shifts
-    let audioDtwFM = null;
-    let audioDtwSparse = null;
-    let audioConFM = null;
-    let audioConSparse = null;
-
-    for (const idx of shortlist) {
-      const tr = tracks[idx];
-      const tm = tr.frames;
-      const audioShorter = ta <= tm;
-      const res = details[idx];
-      const localShifts = collectStage2Shifts(res, cfg.stage2ShiftRadius, allowedSet);
-
-      let bestDtw = Infinity;
-      let bestConDtw = Infinity;
-      let bestSh = res.jointShift;
-
-      if (cfg.fuseWDtw > 0) {
-        if (audioShorter) {
-          if (!audioDtwSparse) audioDtwSparse = toSparseFrames(audioFeat.dtwChroma, ta);
-          const mFM = getTrackDtwWeightedFM(tr);
-          for (const sh of localShifts) {
-            const r = ((sh % 12) + 12) % 12;
-            const sc = subseqDtwPrepared(audioDtwSparse, mFM, tm, (12 - r) % 12, bestDtw);
-            if (sc < bestDtw) {
-              bestDtw = sc;
-              bestSh = sh;
-            }
-          }
-        } else {
-          if (!audioDtwFM) audioDtwFM = toFrameMajor(audioFeat.dtwChroma, ta);
-          const mSparse = getTrackDtwWeightedSparse(tr);
-          for (const sh of localShifts) {
-            const r = ((sh % 12) + 12) % 12;
-            const sc = subseqDtwPrepared(mSparse, audioDtwFM, ta, r, bestDtw);
-            if (sc < bestDtw) {
-              bestDtw = sc;
-              bestSh = sh;
-            }
-          }
-        }
-      }
-
-      if (cfg.fuseWDtwContrast > 0) {
-        if (audioShorter) {
-          if (!audioConSparse) audioConSparse = toSparseFrames(audioFeat.melodyContrast, ta);
-          const mFM = getTrackDtwContrastFM(tr);
-          for (const sh of localShifts) {
-            const r = ((sh % 12) + 12) % 12;
-            const scC = subseqDtwPrepared(audioConSparse, mFM, tm, (12 - r) % 12, bestConDtw);
-            if (scC < bestConDtw) {
-              bestConDtw = scC;
-              if (cfg.fuseWDtw <= 0) bestSh = sh;
-            }
-          }
-        } else {
-          if (!audioConFM) audioConFM = toFrameMajor(audioFeat.melodyContrast, ta);
-          const mSparse = getTrackDtwContrastSparse(tr);
-          for (const sh of localShifts) {
-            const r = ((sh % 12) + 12) % 12;
-            const scC = subseqDtwPrepared(mSparse, audioConFM, ta, r, bestConDtw);
-            if (scC < bestConDtw) {
-              bestConDtw = scC;
-              if (cfg.fuseWDtw <= 0) bestSh = sh;
-            }
-          }
-        }
-      }
-
-      const path = res.modulationShifts;
-      const compressed = compressShiftPath(path);
-      if (cfg.enableModulation && compressed.length > 1) {
-        const dtwModReg = 0.015 * (compressed.length - 1);
-        const cutDtw = bestDtw - dtwModReg;
-        const cutCon = bestConDtw - dtwModReg;
-        if (res.midiShorter) {
-          if (cfg.fuseWDtw > 0) {
-            const mDtwMod = applyPiecewiseShift(tr.weighted, tm, path, false);
-            if (!audioDtwFM) audioDtwFM = toFrameMajor(audioFeat.dtwChroma, ta);
-            const scM =
-              (audioShorter
-                ? subseqDtwPrepared(audioDtwSparse || (audioDtwSparse = toSparseFrames(audioFeat.dtwChroma, ta)), toFrameMajor(mDtwMod, tm), tm, 0, cutDtw)
-                : subseqDtwPrepared(toSparseFrames(mDtwMod, tm), audioDtwFM, ta, 0, cutDtw)) + dtwModReg;
-            if (scM < bestDtw) {
-              bestDtw = scM;
-              bestSh = res.jointShift;
-            }
-          }
-          if (cfg.fuseWDtwContrast > 0) {
-            const mConMod = applyPiecewiseShift(tr.contrast, tm, path, false);
-            if (!audioConFM) audioConFM = toFrameMajor(audioFeat.melodyContrast, ta);
-            const scCm =
-              (audioShorter
-                ? subseqDtwPrepared(audioConSparse || (audioConSparse = toSparseFrames(audioFeat.melodyContrast, ta)), toFrameMajor(mConMod, tm), tm, 0, cutCon)
-                : subseqDtwPrepared(toSparseFrames(mConMod, tm), audioConFM, ta, 0, cutCon)) + dtwModReg;
-            if (scCm < bestConDtw) bestConDtw = scCm;
-          }
-        } else {
-          if (cfg.fuseWDtw > 0) {
-            const aDtwDemod = applyPiecewiseShift(audioFeat.dtwChroma, ta, path, true);
-            const scM =
-              (audioShorter
-                ? subseqDtwPrepared(toSparseFrames(aDtwDemod, ta), getTrackDtwWeightedFM(tr), tm, 0, cutDtw)
-                : subseqDtwPrepared(getTrackDtwWeightedSparse(tr), toFrameMajor(aDtwDemod, ta), ta, 0, cutDtw)) + dtwModReg;
-            if (scM < bestDtw) {
-              bestDtw = scM;
-              bestSh = res.jointShift;
-            }
-          }
-          if (cfg.fuseWDtwContrast > 0) {
-            const aConDemod = applyPiecewiseShift(audioFeat.melodyContrast, ta, path, true);
-            const scCm =
-              (audioShorter
-                ? subseqDtwPrepared(toSparseFrames(aConDemod, ta), getTrackDtwContrastFM(tr), tm, 0, cutCon)
-                : subseqDtwPrepared(getTrackDtwContrastSparse(tr), toFrameMajor(aConDemod, ta), ta, 0, cutCon)) + dtwModReg;
-            if (scCm < bestConDtw) bestConDtw = scCm;
-          }
-        }
-      }
-
-      dtwVals.push(bestDtw);
-      dtwConVals.push(bestConDtw);
-      dtwShiftMap.set(idx, bestSh);
-    }
-
-    const zDtwArr = robustZScoreArray(dtwVals, false);
-    const zDtwConArr = robustZScoreArray(dtwConVals, false);
-    for (let k = 0; k < shortlist.length; k++) {
-      dtwMap.set(shortlist[k], zDtwArr[k]);
-      dtwConMap.set(shortlist[k], zDtwConArr[k]);
-    }
+    dtwItemLists = [evalStage2DtwShard(audioFeat, tracks, s1b.detailsByIdx, stage1Merged.shortlist, cfg)];
   }
 
-  // Stage 3: Robust Z-score fusion (renormalized gracefully if short clip skipped Stage 1b)
-  const wTotal =
-    cfg.fuseWJoint + cfg.fuseWMelCon + wWinEff + wPeakEff + cfg.fuseWDtw + cfg.fuseWDtwContrast;
-  const invTotal = 1.0 / Math.max(wTotal, 1e-8);
-
-  const ranked = [];
-  for (let i = 0; i < n; i++) {
-    const base =
-      cfg.fuseWJoint * zJoint[i] +
-      cfg.fuseWMelCon * zMc[i] +
-      wWinEff * zWin[i] +
-      wPeakEff * zPeak[i];
-    const dtwTerm = dtwMap.has(i)
-      ? cfg.fuseWDtw * dtwMap.get(i)
-      : cfg.fuseWDtw * cfg.outsideStage2Penalty;
-    const dtwConTerm = dtwConMap.has(i)
-      ? cfg.fuseWDtwContrast * dtwConMap.get(i)
-      : cfg.fuseWDtwContrast * cfg.outsideStage2Penalty;
-
-    const score = (base + dtwTerm + dtwConTerm) * invTotal;
-    const shift = dtwShiftMap.has(i)
-      ? dtwShiftMap.get(i)
-      : zMc[i] < zJoint[i]
-      ? details[i].melConShift
-      : details[i].jointShift;
-    const shiftPath = details[i].confirmedShiftPath;
-
-    ranked.push({
-      name: tracks[i].name,
-      filename: tracks[i].filename,
-      score,
-      shift,
-      shiftPath,
-      similarity: jointRaw[i],
-    });
-  }
-
-  ranked.sort((a, b) => a.score - b.score);
-  return attachConfidence(ranked);
+  return mergeFinalShards(tracks, stage1Merged, dtwItemLists, useMultiWin, cfg);
 }
 
 // ============================================================================
@@ -4468,6 +4722,7 @@ export function evalPartialShard(audioFeat, shardTracks, penJoint, penMc, cfg = 
       melConShift: res.melConShift,
       confirmedShiftPath: res.confirmedShiftPath,
       bestLag: res.bestLag,
+      mcBestLag: res.melConBestLag ?? res.bestLag,
       pathShifts: res.modulationShifts,
       rate: res.bestRate,
       circular,
@@ -4517,32 +4772,74 @@ export function mergePartialShards(tracksMeta, shardItemLists, cfg = DEFAULT_CON
   return attachConfidence(ranked);
 }
 
+function useCircularFinal(cfg, audioFrames) {
+  const maxSec = cfg.finalCircularMaxSec ?? 0;
+  return Boolean(cfg.partialLoopTemplates && maxSec > 0 && audioFrames <= Math.round(maxSec * POOLED_FPS));
+}
+
+function doubleFrameMajor(fm) {
+  const out = new Float32Array(fm.length * 2);
+  out.set(fm, 0);
+  out.set(fm, fm.length);
+  return out;
+}
+
 /**
  * Stage 1 Pass 1a on a worker shard (3 anchor rates, or all rates if coarse-to-fine disabled).
  * Keeps mutable per-track `states` & `audioFftCache` inside the worker for Pass 1b.
  */
 export function evalStage1aShard(audioFeat, shardTracks, penJoint, penMc, cfg = DEFAULT_CONFIG) {
-  const audioFftCache = new Map();
+  const audioStretchCache = new Map();
+  const audioFftCachesByKey = new Map();
   const useCoarseToFine =
     cfg.anchorRates && cfg.anchorRates.length >= 3 && cfg.rates.length > cfg.anchorRates.length;
   const rates = useCoarseToFine ? cfg.anchorRates : cfg.rates;
+  const circular = useCircularFinal(cfg, audioFeat.frames);
+
   const statesByIdx = new Map();
   const coarseItems = new Array(shardTracks.length);
+
+  if (circular) {
+    // Short recording (<= ~12.2 s): use looped circular template correlation so recordings
+    // straddling the 8-bar loop seam still align in one piece across all tempo rates.
+    const circAudioCache = new Map();
+    audioFftCachesByKey.set(0, circAudioCache);
+    for (let k = 0; k < shardTracks.length; k++) {
+      const tr = shardTracks[k];
+      const gIdx = tr.globalIdx;
+      const st = createAlignmentState();
+      for (let ri = 0; ri < rates.length; ri++) {
+        evalRateIntoBest(audioFeat, tr, rates[ri], cfg, true, circAudioCache, null, st, false, true);
+      }
+      statesByIdx.set(gIdx, st);
+      coarseItems[k] = {
+        globalIdx: gIdx,
+        coarseScore: 0.65 * (st.bestJoint - penJoint[gIdx]) + 0.35 * (st.bestMc - penMc[gIdx]),
+      };
+    }
+    return { useCoarseToFine, circular: true, statesByIdx, audioStretchCache, audioFftCachesByKey, coarseItems };
+  }
+
+  const audioFeatsByR = rates.map((r) => getStretchedAudioFeat(audioFeat, r, audioStretchCache));
+  const audioFftCachesByR = rates.map((r) => {
+    const key = Math.round(r * 1000);
+    let m = audioFftCachesByKey.get(key);
+    if (!m) { m = new Map(); audioFftCachesByKey.set(key, m); }
+    return m;
+  });
 
   for (let k = 0; k < shardTracks.length; k++) {
     const tr = shardTracks[k];
     const gIdx = tr.globalIdx;
     const st = createAlignmentState();
-    for (let ri = 0; ri < rates.length; ri++) {
-      evalRateIntoBest(audioFeat, tr, rates[ri], cfg, true, audioFftCache, null, st, true);
-    }
+    evalTrackMultiRateAudioStretched(audioFeatsByR, rates, tr, cfg, st, audioFftCachesByR);
     statesByIdx.set(gIdx, st);
     coarseItems[k] = {
       globalIdx: gIdx,
       coarseScore: 0.65 * (st.bestJoint - penJoint[gIdx]) + 0.35 * (st.bestMc - penMc[gIdx]),
     };
   }
-  return { useCoarseToFine, statesByIdx, audioFftCache, coarseItems };
+  return { useCoarseToFine, circular: false, statesByIdx, audioStretchCache, audioFftCachesByKey, coarseItems };
 }
 
 /**
@@ -4579,7 +4876,7 @@ export function evalStage1bRefineShard(
   penMc,
   cfg = DEFAULT_CONFIG
 ) {
-  const { useCoarseToFine, statesByIdx, audioFftCache } = stage1aCtx;
+  const { useCoarseToFine, circular, statesByIdx, audioStretchCache, audioFftCachesByKey } = stage1aCtx;
 
   if (useCoarseToFine && targetGlobalIdxs && targetGlobalIdxs.length > 0) {
     const targetSet = new Set(targetGlobalIdxs);
@@ -4587,6 +4884,7 @@ export function evalStage1bRefineShard(
     const step = cfg.rateStep || 0.04;
     const minR = cfg.rates[0];
     const maxR = cfg.rates[cfg.rates.length - 1];
+    const circAudioCache = circular ? audioFftCachesByKey.get(0) || new Map() : null;
 
     for (let k = 0; k < shardTracks.length; k++) {
       const tr = shardTracks[k];
@@ -4594,11 +4892,28 @@ export function evalStage1bRefineShard(
       if (!targetSet.has(gIdx)) continue;
       const st = statesByIdx.get(gIdx);
       const center = st.bestRate;
+      const candRates = [];
       for (const cand of [center - step, center + step]) {
         const rounded = Math.round(cand * 100) / 100;
         const key = Math.round(rounded * 1000);
         if (rounded >= minR - 1e-4 && rounded <= maxR + 1e-4 && !anchorSet.has(key)) {
-          evalRateIntoBest(audioFeat, tr, rounded, cfg, true, audioFftCache, null, st, true);
+          candRates.push(rounded);
+        }
+      }
+      if (candRates.length > 0) {
+        if (circular) {
+          for (let ri = 0; ri < candRates.length; ri++) {
+            evalRateIntoBest(audioFeat, tr, candRates[ri], cfg, true, circAudioCache, null, st, false, true);
+          }
+        } else {
+          const candAudio = candRates.map((r) => getStretchedAudioFeat(audioFeat, r, audioStretchCache));
+          const candCaches = candRates.map((r) => {
+            const key = Math.round(r * 1000);
+            let m = audioFftCachesByKey.get(key);
+            if (!m) { m = new Map(); audioFftCachesByKey.set(key, m); }
+            return m;
+          });
+          evalTrackMultiRateAudioStretched(candAudio, candRates, tr, cfg, st, candCaches);
         }
       }
     }
@@ -4609,7 +4924,10 @@ export function evalStage1bRefineShard(
   for (let k = 0; k < shardTracks.length; k++) {
     const tr = shardTracks[k];
     const gIdx = tr.globalIdx;
-    const res = finalizeAlignmentState(audioFeat, statesByIdx.get(gIdx), cfg, true);
+    const st = statesByIdx.get(gIdx);
+    const bestAudio = circular ? audioFeat : getStretchedAudioFeat(audioFeat, st.bestRate, audioStretchCache);
+    const res = finalizeAlignmentState(bestAudio, st, cfg, true);
+    res.circular = Boolean(circular);
     detailsByIdx.set(gIdx, res);
     items[k] = {
       globalIdx: gIdx,
@@ -4642,23 +4960,20 @@ export function evalWindowShard(audioFeat, shardTracks, detailsByIdx, penJoint, 
     const gIdx = tr.globalIdx;
     const det = detailsByIdx.get(gIdx);
     const baseRate = det ? det.bestRate : 1.0;
-    const rateList = [baseRate];
+    const st = getStretchedTrack(tr, baseRate);
+    const tm = st.frames;
     const sims = new Float64Array(nWin);
     sims.fill(-1e9);
 
-    for (let ri = 0; ri < rateList.length; ri++) {
-      const st = getStretchedTrack(tr, rateList[ri]);
-      const tm = st.frames;
-      for (let w = 0; w < nWin; w++) {
-        const wf = windows[w];
-        const ta = wf.frames;
-        const nBlocks = chooseBlockCount(Math.min(ta, tm), cfg, 3);
-        const { eJoint, eMc, nValid } = blockCorrJointAndMc(wf, st, nBlocks, cfg, winCaches[w], false);
-        const vj = viterbiAllLags(eJoint, nBlocks, cfg.shifts, nValid, cfg.modulationPenalty, false, 0.0, false);
-        const vmc = viterbiAllLags(eMc, nBlocks, cfg.shifts, nValid, cfg.modulationPenalty, false, 0.0, false);
-        const sim = 0.65 * (vj.score - penJoint[gIdx]) + 0.35 * (vmc.score - penMc[gIdx]);
-        if (sim > sims[w]) sims[w] = sim;
-      }
+    for (let w = 0; w < nWin; w++) {
+      const wf = windows[w];
+      const ta = wf.frames;
+      const nBlocks = chooseBlockCount(Math.min(ta, tm), cfg, 3);
+      const { eJoint, eMc, nValid } = blockCorrJointAndMc(wf, st, nBlocks, cfg, winCaches[w], false);
+      const vj = viterbiAllLags(eJoint, nBlocks, cfg.shifts, nValid, cfg.modulationPenalty, false, 0.0, false);
+      const vmc = viterbiAllLags(eMc, nBlocks, cfg.shifts, nValid, cfg.modulationPenalty, false, 0.0, false);
+      const sim = 0.65 * (vj.score - penJoint[gIdx]) + 0.35 * (vmc.score - penMc[gIdx]);
+      if (sim > sims[w]) sims[w] = sim;
     }
     rows[k] = { globalIdx: gIdx, sims };
   }
@@ -4765,19 +5080,27 @@ export function evalStage2DtwShard(
     const tm = tr.frames;
     const audioShorter = ta <= tm;
     const res = detailsByIdx.get(gIdx);
-    const localShifts = collectStage2Shifts(res, cfg.stage2ShiftRadius, allowedSet);
+    const circDtw = Boolean(res.circular && audioShorter);
+    const allShift =
+      res.allShift !== null && res.allShift !== undefined
+        ? res.allShift
+        : computeBestAllShift(audioFeat, tr, res.bestRate, cfg, Boolean(res.circular));
+    const localShifts = collectStage2Shifts({ ...res, allShift }, cfg.stage2ShiftRadius, allowedSet);
 
     let bestDtw = Infinity;
     let bestConDtw = Infinity;
     let bestSh = res.jointShift;
+    let loopedWeightedFM = null;
+    let loopedContrastFM = null;
+    const dtwTm = circDtw ? tm * 2 : tm;
 
     if (cfg.fuseWDtw > 0) {
       if (audioShorter) {
         if (!audioDtwSparse) audioDtwSparse = toSparseFrames(audioFeat.dtwChroma, ta);
-        const mFM = getTrackDtwWeightedFM(tr);
+        const mFM = circDtw ? (loopedWeightedFM = doubleFrameMajor(getTrackDtwWeightedFM(tr))) : getTrackDtwWeightedFM(tr);
         for (const sh of localShifts) {
           const r = ((sh % 12) + 12) % 12;
-          const sc = subseqDtwPrepared(audioDtwSparse, mFM, tm, (12 - r) % 12, bestDtw);
+          const sc = subseqDtwPrepared(audioDtwSparse, mFM, dtwTm, (12 - r) % 12, bestDtw);
           if (sc < bestDtw) {
             bestDtw = sc;
             bestSh = sh;
@@ -4800,10 +5123,10 @@ export function evalStage2DtwShard(
     if (cfg.fuseWDtwContrast > 0) {
       if (audioShorter) {
         if (!audioConSparse) audioConSparse = toSparseFrames(audioFeat.melodyContrast, ta);
-        const mFM = getTrackDtwContrastFM(tr);
+        const mFM = circDtw ? (loopedContrastFM = doubleFrameMajor(getTrackDtwContrastFM(tr))) : getTrackDtwContrastFM(tr);
         for (const sh of localShifts) {
           const r = ((sh % 12) + 12) % 12;
-          const scC = subseqDtwPrepared(audioConSparse, mFM, tm, (12 - r) % 12, bestConDtw);
+          const scC = subseqDtwPrepared(audioConSparse, mFM, dtwTm, (12 - r) % 12, bestConDtw);
           if (scC < bestConDtw) {
             bestConDtw = scC;
             if (cfg.fuseWDtw <= 0) bestSh = sh;
@@ -4837,8 +5160,8 @@ export function evalStage2DtwShard(
             (audioShorter
               ? subseqDtwPrepared(
                   audioDtwSparse || (audioDtwSparse = toSparseFrames(audioFeat.dtwChroma, ta)),
-                  toFrameMajor(mDtwMod, tm),
-                  tm,
+                  circDtw ? doubleFrameMajor(toFrameMajor(mDtwMod, tm)) : toFrameMajor(mDtwMod, tm),
+                  dtwTm,
                   0,
                   cutDtw
                 )
@@ -4855,8 +5178,8 @@ export function evalStage2DtwShard(
             (audioShorter
               ? subseqDtwPrepared(
                   audioConSparse || (audioConSparse = toSparseFrames(audioFeat.melodyContrast, ta)),
-                  toFrameMajor(mConMod, tm),
-                  tm,
+                  circDtw ? doubleFrameMajor(toFrameMajor(mConMod, tm)) : toFrameMajor(mConMod, tm),
+                  dtwTm,
                   0,
                   cutCon
                 )
@@ -4866,9 +5189,10 @@ export function evalStage2DtwShard(
       } else {
         if (cfg.fuseWDtw > 0) {
           const aDtwDemod = applyPiecewiseShift(audioFeat.dtwChroma, ta, path, true);
+          const mFM = circDtw ? (loopedWeightedFM || doubleFrameMajor(getTrackDtwWeightedFM(tr))) : getTrackDtwWeightedFM(tr);
           const scM =
             (audioShorter
-              ? subseqDtwPrepared(toSparseFrames(aDtwDemod, ta), getTrackDtwWeightedFM(tr), tm, 0, cutDtw)
+              ? subseqDtwPrepared(toSparseFrames(aDtwDemod, ta), mFM, dtwTm, 0, cutDtw)
               : subseqDtwPrepared(getTrackDtwWeightedSparse(tr), toFrameMajor(aDtwDemod, ta), ta, 0, cutDtw)) +
             dtwModReg;
           if (scM < bestDtw) {
@@ -4878,9 +5202,10 @@ export function evalStage2DtwShard(
         }
         if (cfg.fuseWDtwContrast > 0) {
           const aConDemod = applyPiecewiseShift(audioFeat.melodyContrast, ta, path, true);
+          const mFM = circDtw ? (loopedContrastFM || doubleFrameMajor(getTrackDtwContrastFM(tr))) : getTrackDtwContrastFM(tr);
           const scCm =
             (audioShorter
-              ? subseqDtwPrepared(toSparseFrames(aConDemod, ta), getTrackDtwContrastFM(tr), tm, 0, cutCon)
+              ? subseqDtwPrepared(toSparseFrames(aConDemod, ta), mFM, dtwTm, 0, cutCon)
               : subseqDtwPrepared(getTrackDtwContrastSparse(tr), toFrameMajor(aConDemod, ta), ta, 0, cutCon)) +
             dtwModReg;
           if (scCm < bestConDtw) bestConDtw = scCm;

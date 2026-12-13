@@ -35,7 +35,7 @@ const HPSS_HALF_F = HPSS_KERNEL_F >> 1;
 // --- Cached FFT twiddle tables (power-of-2 sizes, Radix-4 + Radix-2) ---
 const twiddleCache = new Map();
 
-function getTwiddles(n) {
+export function getTwiddles(n) {
   let entry = twiddleCache.get(n);
   if (entry) return entry;
 
@@ -58,7 +58,24 @@ function getTwiddles(n) {
     }
     bitRev[i] = r;
   }
-  entry = { cos, sin, bitRev, bits };
+  // Fused Hermitian-unpack + bit-reversal tables for branch-free 2-for-1 IFFT packing
+  const half = n >> 1;
+  const hermIdx = new Int32Array(n);
+  const hermSign = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const idx = bitRev[i];
+    if (idx === 0 || idx === half) {
+      hermIdx[i] = idx;
+      hermSign[i] = 0.0;
+    } else if (idx < half) {
+      hermIdx[i] = idx;
+      hermSign[i] = 1.0;
+    } else {
+      hermIdx[i] = n - idx;
+      hermSign[i] = -1.0;
+    }
+  }
+  entry = { cos, sin, bitRev, bits, hermIdx, hermSign };
   twiddleCache.set(n, entry);
   return entry;
 }
@@ -120,17 +137,32 @@ export function getPfaPlan(n) {
     throw new Error(`Unsupported smooth FFT size: ${n} (M=${M}, P=${P})`);
   }
 
-  const { bitRev } = getTwiddles(P);
+  const pTw = getTwiddles(P);
+  const { bitRev } = pTw;
   const invP = modInvInt(P, M);
   const invM = modInvInt(M, P);
 
   // Fused input gather map: sub[m][p] reads input[inBitRevMap[m * P + p]],
   // already in bit-reversed order for the P-point FFT!
   const inBitRevMap = new Int32Array(n);
+  const half = n >> 1;
+  const hermIdx = new Int32Array(n);
+  const hermSign = new Float64Array(n);
   for (let m = 0; m < M; m++) {
     const base = m * P;
     for (let p = 0; p < P; p++) {
-      inBitRevMap[base + p] = (P * m + M * bitRev[p]) % n;
+      const idx = (P * m + M * bitRev[p]) % n;
+      inBitRevMap[base + p] = idx;
+      if (idx === 0 || idx === half) {
+        hermIdx[base + p] = idx;
+        hermSign[base + p] = 0.0;
+      } else if (idx < half) {
+        hermIdx[base + p] = idx;
+        hermSign[base + p] = 1.0;
+      } else {
+        hermIdx[base + p] = n - idx;
+        hermSign[base + p] = -1.0;
+      }
     }
   }
 
@@ -148,7 +180,7 @@ export function getPfaPlan(n) {
   const subRe = Array.from({ length: M }, (_, m) => bufRe.subarray(m * P, (m + 1) * P));
   const subIm = Array.from({ length: M }, (_, m) => bufIm.subarray(m * P, (m + 1) * P));
 
-  plan = { M, P, N: n, inBitRevMap, outMap, bufRe, bufIm, subRe, subIm };
+  plan = { M, P, N: n, pTw, inBitRevMap, hermIdx, hermSign, outMap, bufRe, bufIm, subRe, subIm };
   pfaPlanCache.set(n, plan);
   return plan;
 }
@@ -166,7 +198,8 @@ export function fftRadix2(re, im, inverse = false, skipInverseScale = false) {
   const n = re.length;
   if (n <= 1) return;
 
-  const { bitRev } = getTwiddles(n);
+  const tw = getTwiddles(n);
+  const { bitRev } = tw;
 
   // Bit-reversal permutation
   for (let i = 0; i < n; i++) {
@@ -181,17 +214,17 @@ export function fftRadix2(re, im, inverse = false, skipInverseScale = false) {
     }
   }
 
-  fftRadix2NoBitRev(re, im, inverse, skipInverseScale);
+  fftRadix2NoBitRev(re, im, inverse, skipInverseScale, tw);
 }
 
 /**
  * In-place Radix-4 / Radix-2 FFT assuming input is already bit-reversed.
  */
-export function fftRadix2NoBitRev(re, im, inverse = false, skipInverseScale = false) {
+export function fftRadix2NoBitRev(re, im, inverse = false, skipInverseScale = false, tw = null) {
   const n = re.length;
   if (n <= 1) return;
 
-  const { cos, sin, bits } = getTwiddles(n);
+  const { cos, sin, bits } = tw || getTwiddles(n);
 
   let quarter;
   if ((bits & 1) === 1) {
@@ -412,10 +445,10 @@ export function fftRadix2NoBitRev(re, im, inverse = false, skipInverseScale = fa
  * in bit-reversed order) and scatter results into `re, im`.
  */
 export function fftPfaFromPreGathered(re, im, plan, inverse = false, skipInverseScale = false) {
-  const { M, P, N, outMap, bufRe, bufIm, subRe, subIm } = plan;
+  const { M, P, N, pTw, outMap, bufRe, bufIm, subRe, subIm } = plan;
 
   for (let m = 0; m < M; m++) {
-    fftRadix2NoBitRev(subRe[m], subIm[m], inverse, true);
+    fftRadix2NoBitRev(subRe[m], subIm[m], inverse, true, pTw);
   }
 
   const sgn = inverse ? 1.0 : -1.0;

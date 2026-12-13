@@ -84,7 +84,7 @@ function sendWorkerReq(entry, msg, transfer = []) {
 async function initShardPool(buffer, metaList, penJoint, penMc) {
   if (typeof Worker !== "function") return null;
   const hw = (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 2;
-  const poolSize = Math.min(4, Math.max(1, hw), metaList.length);
+  const poolSize = Math.min(6, Math.max(1, hw), metaList.length);
   if (poolSize <= 1) return null;
 
   const entries = [];
@@ -177,7 +177,7 @@ async function runMatchPartial(feat, tSec) {
   }
   const tracking = liveTempoEnabled(DEFAULT_CONFIG);
   // Long live windows are judged as ~10 s sub-windows (see liveSubWindowRanges in matcher.js).
-  const ranges = liveSubWindowRanges(feat.frames, DEFAULT_CONFIG);
+  const ranges = liveSubWindowRanges(feat.frames, DEFAULT_CONFIG, feat.startFrame || 0);
   const lightFeat = lightLiveFeat(feat);
   const scoreAt = async (rate) => {
     const replies = await Promise.all(

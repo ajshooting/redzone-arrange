@@ -31,6 +31,7 @@ import {
   evalLiveShardWindows,
   evalPartialShard,
   liveSubWindowRanges,
+  liveTempoProbePlan,
   evalStage1aShard,
   evalStage1bRefineShard,
   evalStage2DtwShard,
@@ -173,9 +174,11 @@ log(`PASS: matchPartial & matchFinal recovered ${target.name} (+${shift} semiton
   };
   const seamRes = matchPartial(seamFeat, db);
   assert(seamRes[0].name === target.name && seamRes[0].shift === shift, `loop-seam matchPartial failed: ${JSON.stringify(seamRes[0])}`);
+  const seamFinalRes = matchFinal(seamFeat, db);
+  assert(seamFinalRes[0].name === target.name && seamFinalRes[0].shift === shift, `loop-seam matchFinal failed: ${JSON.stringify(seamFinalRes[0])}`);
   const noLoop = matchPartial(seamFeat, db, { ...DEFAULT_CONFIG, partialLoopTemplates: false });
   const noLoopRank = noLoop.findIndex((r) => r.name === target.name) + 1;
-  log(`PASS: loop-seam live window recovered ${target.name} (rank 1 with looped templates; rank ${noLoopRank} without)`);
+  log(`PASS: loop-seam live & short final recovered ${target.name} (rank 1 with looped templates; rank ${noLoopRank} without)`);
   clearSessionCaches(db);
 }
 
@@ -235,8 +238,14 @@ log(`PASS: matchPartial & matchFinal recovered ${target.name} (+${shift} semiton
   for (let k = 1; k <= 8; k++) ranked = matchPartialLive(fastFeat, db, DEFAULT_CONFIG, tempo, 2 * k);
   assert(tempo.rate < 1.0, `tempo should follow the faster audio (template rate < 1), got ${tempo.rate}`);
   assert(ranked[0].name === target.name, `tempo-tracked top-1 ${ranked[0].name}`);
+  const pNorm = liveTempoProbePlan(ranked, db.tracks, 1.0, DEFAULT_CONFIG);
+  assert(pNorm.rates.length === 4 && !pNorm.rates.includes(0.88) && !pNorm.rates.includes(1.12), `normal probe rates=${pNorm.rates}`);
+  const pLow = liveTempoProbePlan(ranked, db.tracks, 0.94, DEFAULT_CONFIG);
+  assert(pLow.rates.includes(0.88) && pLow.rates.includes(0.91), `low-edge probe rates=${pLow.rates}`);
+  const pHigh = liveTempoProbePlan(ranked, db.tracks, 1.06, DEFAULT_CONFIG);
+  assert(pHigh.rates.includes(1.09) && pHigh.rates.includes(1.12), `high-edge probe rates=${pHigh.rates}`);
   clearSessionCaches(db);
-  log(`PASS: session tempo follows 6% faster audio (template rate ${tempo.rate}, top-1 ${ranked[0].name})`);
+  log(`PASS: session tempo follows 6% faster audio (template rate ${tempo.rate}, top-1 ${ranked[0].name}, adaptive edge probe OK)`);
 }
 
 // 4d. Live sub-window layout: short windows and the unlooped whole-session window stay whole
@@ -607,7 +616,7 @@ log("PASS: StreamingAudioExtractor exact batch parity, non-destructive partial s
   for (let ti = 0; ti < ticks.length; ti++) {
     const feat = ticks[ti];
     const single = matchPartialLive(feat, db, DEFAULT_CONFIG, null, 20 + ti);
-    const ranges = liveSubWindowRanges(feat.frames, DEFAULT_CONFIG);
+    const ranges = liveSubWindowRanges(feat.frames, DEFAULT_CONFIG, feat.startFrame || 0);
     assert(ranges && ranges.length === 3, `expected 3 sub-windows on 20s tick ${ti}`);
     const perWinByShard = shardDbs.map((sdb) =>
       evalLiveShardWindows(feat, sdb.tracks, penJoint, penMc, DEFAULT_CONFIG, null, ranges)
