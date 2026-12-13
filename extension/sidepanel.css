@@ -618,6 +618,13 @@ body {
   gap: 12px;
 }
 
+.footer-links {
+  flex-shrink: 0;
+  display: flex;
+  gap: 10px;
+  white-space: nowrap;
+}
+
 .footer-link {
   flex-shrink: 0;
   font-size: var(--text-sm);
@@ -632,6 +639,10 @@ body {
 }
 
 .telemetry-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: var(--text-sm);
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;

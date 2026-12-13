@@ -1,6 +1,6 @@
 # プライバシーポリシー / Privacy Policy
 
-**最終更新日 / Last Updated:** 2026-12-11  
+**最終更新日 / Last Updated:** 2026-12-13  
 **対象拡張機能 / Extension:** RED ZONE Arrange Identifier
 
 ---
@@ -29,8 +29,12 @@
 本拡張機能は、外部 API、広告 SDK、アクセス解析（Google Analytics 等）、およびリモートコード実行を一切使用していません。
 
 ### 5. お問い合わせ
-本ポリシーに関するお問い合わせは、GitHub リポジトリの Issues よりご連絡ください。  
-https://github.com/ajshooting/redzone-arrange/issues
+ご要望、誤判定のご報告、本ポリシーに関するお問い合わせは、お問い合わせフォームまたは GitHub リポジトリの Issues よりご連絡ください。
+
+- お問い合わせフォーム: https://forms.gle/YtqtbkTRHmwNTxnn6
+- GitHub Issues: https://github.com/ajshooting/redzone-arrange/issues
+
+お問い合わせフォームには Google フォームを利用しています。フォームに入力して送信した内容（連絡先を記入した場合はそれを含む）は、Google のプライバシーポリシー（https://policies.google.com/privacy）に従って取り扱われ、開発者は返信と本拡張機能の改善のためにのみ使用します。本拡張機能がフォームに情報を自動で送信することはありません。
 
 ---
 
@@ -56,5 +60,9 @@ The Extension accesses tab audio or microphone input **only** from when the user
 The Extension performs zero network requests, uses no third-party analytics/tracking SDKs, and loads no remote code.
 
 ### 5. Contact
-For questions regarding this policy, please open an issue on GitHub:  
-https://github.com/ajshooting/redzone-arrange/issues
+For feature requests, misidentification reports, or questions regarding this policy, please use the contact form or open an issue on GitHub:
+
+- Contact form (in Japanese): https://forms.gle/YtqtbkTRHmwNTxnn6
+- GitHub Issues: https://github.com/ajshooting/redzone-arrange/issues
+
+The contact form is hosted on Google Forms. Anything you choose to submit (including contact details, if you provide them) is handled under Google's Privacy Policy (https://policies.google.com/privacy) and is used by the developer only to reply to you and to improve the Extension. The Extension itself never sends anything to the form.

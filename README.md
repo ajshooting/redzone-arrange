@@ -17,6 +17,8 @@
 
 音声の処理はすべてブラウザ内で行い、外部には送信しません。詳しくは [PRIVACY.md](PRIVACY.md) を参照してください。更新履歴は [CHANGELOG.md](CHANGELOG.md) にあります。
 
+ご要望や誤判定のご報告は、[お問い合わせフォーム](https://forms.gle/YtqtbkTRHmwNTxnn6)（Google フォーム）からお送りください。
+
 ## まだ苦手なもの / 未対応のもの
 
 - BPM 165 から離れているもの / BPM が変化するもの

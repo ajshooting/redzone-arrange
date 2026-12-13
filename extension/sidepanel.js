@@ -330,10 +330,8 @@ function setIdleVisuals() {
 }
 
 function updateTelemetry(msg) {
-  const inKhz = (msg.inputSr / 1000).toFixed(1);
-  const outKhz = (msg.targetSr / 1000).toFixed(2);
   const totalMs = (msg.dspMs || 0) + (msg.matchMs || 0);
-  telemetryTextEl.textContent = `${inKhz} kHz → ${outKhz} kHz · ${trackCount}曲 · ${totalMs}ms`;
+  telemetryTextEl.textContent = `処理 ${totalMs}ms`;
 }
 
 // Below this top-1 confidence the answer is right only ~1 time in 5 (measured on live windows),
@@ -723,7 +721,7 @@ async function startRecording({ auto = false } = {}) {
     resultPhaseEl.classList.remove("is-final");
     updateRecordButtonText();
 
-    telemetryTextEl.textContent = `${(audioCtx.sampleRate / 1000).toFixed(1)} kHz → 22.05 kHz · ${trackCount}曲`;
+    telemetryTextEl.textContent = "";
 
     // Semi-realtime partial analysis at the user-selected interval while recording
     partialInFlight = false;
