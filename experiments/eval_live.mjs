@@ -10,6 +10,8 @@
  *   node experiments/eval_live.mjs --window 20
  *   node experiments/eval_live.mjs --mod                # synthetic key change every 4-8 s
  *   node experiments/eval_live.mjs --medley             # 2-song medleys, adds switch latency
+ *   node experiments/eval_live.mjs --collab 8           # whole clips back to back, 8 per sequence
+ *   node experiments/eval_live.mjs --dir <folder> --label-file <tsv>   # another clip folder
  *   node experiments/eval_live.mjs --set liveSmoothing=false --set partialMaxBlocks=4
  *   node experiments/eval_live.mjs --labels             # list clips and their inferred song
  *
@@ -21,6 +23,11 @@
  *   --set "partialRates=[0.94,1.0,1.06]" --set "liveTempoRates=[1.0]"
  *   node experiments/eval_live.mjs --tempo 1.06       # every clip played 6 % faster
  *   node experiments/eval_live.mjs --contrast 1.5     # melody local-contrast window (s) of the audio side
+ *
+ * --collab K plays the clips (shuffled with a fixed seed) back to back in sequences of K whole
+ * clips, the way a collab video strings parts together, and reports the switch latency too.
+ * --label-file reads "<file name or its trailing [id]>\t<song name>" lines instead of inferring
+ * the song from the file name.
  *
  * Needs node and ffmpeg (mp3s are decoded through a pipe; nothing is written to disk).
  * One full run takes a few minutes; separate configs can run in parallel shells.
@@ -35,7 +42,7 @@ import { DEFAULT_CONFIG, createLiveSmoother, createLiveTempo, matchPartialLive, 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 
 // ---- CLI ----
-const opts = { window: 10, step: 1, mod: false, medley: false, limit: Infinity, verbose: false, labels: false, tempo: 1, contrast: undefined, set: {} };
+const opts = { window: 10, step: 1, mod: false, medley: false, collab: 0, dir: null, labelFile: null, limit: Infinity, verbose: false, labels: false, tempo: 1, contrast: undefined, set: {} };
 for (let i = 2; i < process.argv.length; i++) {
   const a = process.argv[i];
   const next = () => process.argv[++i];
@@ -43,6 +50,9 @@ for (let i = 2; i < process.argv.length; i++) {
   else if (a === "--step") opts.step = Number(next());
   else if (a === "--mod") opts.mod = true;
   else if (a === "--medley") opts.medley = true;
+  else if (a === "--collab") opts.collab = Number(next());
+  else if (a === "--dir") opts.dir = next();
+  else if (a === "--label-file") opts.labelFile = next();
   else if (a === "--limit") opts.limit = Number(next());
   else if (a === "--verbose") opts.verbose = true;
   else if (a === "--labels") opts.labels = true;
@@ -61,7 +71,7 @@ const db = parseFingerprints(buf.buffer.slice(buf.byteOffset, buf.byteOffset + b
 
 // Ground truth from the file name (same results as redzone_arrange/labels.py infer_label on
 // zone_sounds2), except that the "Mermaid …" arranges count as MAR-MAID, as in the README.
-function inferLabel(fileName) {
+let inferLabel = function inferLabelFromFileName(fileName) {
   const norm = (s) => ` ${s.toUpperCase().replace(/[^A-Z0-9]+/g, " ").trim()} `;
   const title = norm(fileName.replace(/\.\w+$/, "").replace(/\s*\[[A-Za-z0-9_-]{8,15}\]\s*$/, ""));
   if (title.includes(" MERMAID ")) return "MAR-MAID.mid";
@@ -79,7 +89,7 @@ function inferLabel(fileName) {
     }
   }
   return best ? best.file : null;
-}
+};
 
 function decode(file) {
   return new Promise((resolve, reject) => {
@@ -136,7 +146,20 @@ function applyMod(feat, shiftAt, tEnd) {
   return out;
 }
 
-const audioDir = path.join(ROOT, "zone_sounds2");
+const audioDir = opts.dir ? path.resolve(opts.dir) : path.join(ROOT, "zone_sounds2");
+if (opts.labelFile) {
+  // "<file name or its trailing [id]>\t<song name>" lines
+  const byKey = new Map(
+    fs.readFileSync(opts.labelFile, "utf8").split("\n").filter((l) => l.includes("\t")).map((l) => l.split("\t").map((x) => x.trim()))
+  );
+  const byName = new Map(db.tracks.map((t) => [t.name, t.filename]));
+  const fromFile = inferLabel;
+  inferLabel = (fileName) => {
+    const id = (fileName.match(/\[([A-Za-z0-9_-]{8,15})\]\.\w+$/) || [])[1];
+    const name = byKey.get(fileName) ?? (id ? byKey.get(id) : undefined);
+    return name ? byName.get(name) ?? null : fromFile(fileName);
+  };
+}
 if (opts.labels) {
   for (const name of fs.readdirSync(audioDir).filter((f) => f.endsWith(".mp3")).sort()) {
     console.log(`${String(inferLabel(name)).padEnd(24)} ${name}`);
@@ -168,10 +191,30 @@ if (opts.medley) {
     const pcm = new Float32Array(pa.length + pb.length);
     pcm.set(pa, 0);
     pcm.set(pb, pa.length);
-    const boundary = pa.length / TARGET_SR;
-    pairs.push({ name: `${a.name.slice(0, 20)} + ${b.name.slice(0, 20)}`, label: a.label, labelB: b.label, boundary, pcm });
+    const segs = [{ t0: 0, label: a.label }, { t0: pa.length / TARGET_SR, label: b.label }];
+    pairs.push({ name: `${a.name.slice(0, 20)} + ${b.name.slice(0, 20)}`, label: a.label, segs, pcm });
   }
   clips = pairs;
+}
+
+// Collabs: whole clips back to back (fixed shuffle), K clips per sequence; labels follow the clip.
+if (opts.collab > 0) {
+  const r = rng(11);
+  const order = clips.map((c, i) => [r(), i]).sort((a, b) => a[0] - b[0]).map((x) => x[1]);
+  const seqs = [];
+  for (let s0 = 0; s0 < order.length; s0 += opts.collab) {
+    const part = order.slice(s0, s0 + opts.collab).map((i) => clips[i]);
+    const pcm = new Float32Array(part.reduce((a, c) => a + c.pcm.length, 0));
+    const segs = [];
+    let off = 0;
+    for (const c of part) {
+      pcm.set(c.pcm, off);
+      segs.push({ t0: off / TARGET_SR, label: c.label });
+      off += c.pcm.length;
+    }
+    seqs.push({ name: part.map((c) => c.name.slice(0, 12)).join(" + "), label: part[0].label, segs, pcm });
+  }
+  clips = seqs;
 }
 
 // ---- replay ----
@@ -183,7 +226,11 @@ for (const [ci, clip] of clips.entries()) {
   const tempo = createLiveTempo(cfg);
   const shiftAt = opts.mod ? modSchedule(1000 + ci, clip.pcm.length / TARGET_SR) : null;
   const dur = clip.pcm.length / TARGET_SR;
-  let pushed = 0, prevTop = null, switchedAt = null, hits = 0, cn = 0;
+  const segs = clip.segs || [{ t0: 0, label: clip.label }];
+  // Switch latency: from each change of song until the new song is first ranked on top
+  // (segment end + 5 s if it never is).
+  const switches = segs.map((sg, i) => ({ t0: sg.t0, label: sg.label, end: i + 1 < segs.length ? segs[i + 1].t0 : dur, check: i > 0 && sg.label !== segs[i - 1].label, at: null }));
+  let pushed = 0, prevTop = null, hits = 0, cn = 0;
   for (let t = 3; t <= dur + 1e-6; t += opts.step) {
     const upto = Math.min(clip.pcm.length, Math.round(t * TARGET_SR));
     for (; pushed < upto; pushed += 4096) ext.pushChunk(clip.pcm.subarray(pushed, Math.min(upto, pushed + 4096)));
@@ -195,7 +242,9 @@ for (const [ci, clip] of clips.entries()) {
     const ranked = smoother.update(matchPartialLive(feat, db, cfg, tempo, t), t);
     ms += performance.now() - t0;
 
-    const label = clip.boundary !== undefined && t > clip.boundary ? clip.labelB : clip.label;
+    let si = 0;
+    for (let k = 1; k < segs.length; k++) if (t > segs[k].t0) si = k;
+    const label = segs[si].label;
     const rank = ranked.findIndex((r) => r.filename === label);
     n++, cn++;
     if (rank === 0) top1++, hits++;
@@ -204,9 +253,9 @@ for (const [ci, clip] of clips.entries()) {
     const top = ranked[0].filename;
     if (prevTop !== null) flipDen++, (flips += top !== prevTop ? 1 : 0);
     prevTop = top;
-    if (clip.boundary !== undefined && t >= clip.boundary && switchedAt === null && top === clip.labelB) switchedAt = t;
+    for (const sw of switches) if (sw.check && sw.at === null && t >= sw.t0 && t < sw.end + 1e-6 && top === sw.label) sw.at = t;
   }
-  if (clip.boundary !== undefined) latencies.push((switchedAt ?? dur + 5) - clip.boundary);
+  for (const sw of switches) if (sw.check) latencies.push((sw.at ?? sw.end + 5) - sw.t0);
   if (opts.verbose) console.log(`${String(Math.round((100 * hits) / Math.max(cn, 1))).padStart(4)}%  ${clip.label.padEnd(20)} ${clip.name}`);
 }
 
@@ -215,7 +264,7 @@ const setDesc = Object.keys(opts.set).length
   ? ` set ${Object.entries(opts.set).map(([k, v]) => `${k}=${v}`).join(" ")}`
   : "";
 console.log(
-  `window=${opts.window || "全体"}s step=${opts.step}s${opts.mod ? " mod" : ""}${opts.medley ? " medley" : ""}${opts.tempo !== 1 ? ` tempo=${opts.tempo}` : ""}${setDesc}\n` +
+  `window=${opts.window || "全体"}s step=${opts.step}s${opts.mod ? " mod" : ""}${opts.medley ? " medley" : ""}${opts.collab ? ` collab=${opts.collab}` : ""}${opts.tempo !== 1 ? ` tempo=${opts.tempo}` : ""}${setDesc}\n` +
     `  clips=${clips.length} updates=${n}  top1 ${pct(top1 / n)}  top3 ${pct(top3 / n)}  MRR ${(rr / n).toFixed(3)}` +
     `  flip ${pct(flips / Math.max(flipDen, 1))}  ${(ms / n).toFixed(0)} ms/update (1 thread)` +
     (latencies.length ? `  switch ${(latencies.reduce((a, b) => a + b, 0) / latencies.length).toFixed(1)} s` : "")
