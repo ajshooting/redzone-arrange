@@ -33,6 +33,7 @@ import {
   evalLiveShardWindows,
   evalPartialShard,
   keyTrackRequests,
+  liveFusionConfig,
   liveSubWindowRanges,
   liveTempoProbePlan,
   evalStage1aFullShard,
@@ -687,15 +688,16 @@ log("PASS: StreamingAudioExtractor exact batch parity, non-destructive partial s
     const perWinByShard = shardDbs.map((sdb) =>
       evalLiveShardWindows(feat, sdb.tracks, penJoint, penMc, DEFAULT_CONFIG, null, ranges)
     );
+    const fuseCfg = liveFusionConfig(DEFAULT_CONFIG, true);
     const s1States = ranges.map((_, w) =>
-      selectLiveDtwShortlist(metaList, perWinByShard.map((r) => r[w]), DEFAULT_CONFIG)
+      selectLiveDtwShortlist(metaList, perWinByShard.map((r) => r[w]), fuseCfg)
     );
     const shortlistsPerWin = s1States.map((s) => s.shortlist);
     const dtwByShard = shardDbs.map((sdb) =>
       evalLiveDtwShardWindows(feat, sdb.tracks, shortlistsPerWin, DEFAULT_CONFIG, ranges)
     );
     const lists = s1States.map((s, w) =>
-      mergeLiveWindowWithDtw(metaList, s, dtwByShard.map((r) => r[w]), DEFAULT_CONFIG)
+      mergeLiveWindowWithDtw(metaList, s, dtwByShard.map((r) => r[w]), fuseCfg)
     );
     const combined = combineLiveSubWindows(lists);
     const sharded = attachKeyTracks(

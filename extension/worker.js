@@ -22,6 +22,7 @@ import {
   createLiveSmoother,
   createLiveTempo,
   keyTrackRequests,
+  liveFusionConfig,
   liveTempoEnabled,
   liveTempoProbePlan,
   liveWantsKeyTracks,
@@ -183,6 +184,7 @@ async function runMatchPartial(feat, tSec) {
   const tracking = liveTempoEnabled(DEFAULT_CONFIG);
   // Long live windows are judged as ~10 s sub-windows (see liveSubWindowRanges in matcher.js).
   const ranges = liveSubWindowRanges(feat.frames, DEFAULT_CONFIG, feat.startFrame || 0);
+  const fuseCfg = liveFusionConfig(DEFAULT_CONFIG, Boolean(ranges));
   const lightFeat = lightLiveFeat(feat);
   const scoreAt = async (rate) => {
     const replies = await Promise.all(
@@ -196,7 +198,7 @@ async function runMatchPartial(feat, tSec) {
       const s1 = selectLiveDtwShortlist(
         tracksMeta,
         replies.map((r) => r.itemsPerWindow[w]),
-        DEFAULT_CONFIG
+        fuseCfg
       );
       s1States[w] = s1;
       shortlistsPerWin[w] = s1.shortlist;
@@ -216,7 +218,7 @@ async function runMatchPartial(feat, tSec) {
         tracksMeta,
         s1States[w],
         dtwReplies ? dtwReplies.map((r) => r.dtwPerWindow[w]) : null,
-        DEFAULT_CONFIG
+        fuseCfg
       );
     }
     return { newest: lists[0], ranked: ranges ? combineLiveSubWindows(lists) : lists[0] };

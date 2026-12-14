@@ -87,16 +87,22 @@ export const DEFAULT_CONFIG = Object.freeze({
   liveEvidenceJointWeight: 0.9,
   liveBeliefBeta: 4.0,
   liveBetaStepExponent: 0.3,
-  liveSwitchTauSec: 2.0,
+  liveSwitchTauSec: 2.5,
   liveSnrGateLow: 2.4,
   liveSnrGateHigh: 4.0,
-  liveSnrMinGain: 0.05,
+  // Below the low gate a window carries almost no evidence, so the ranking holds the last
+  // confidently matched song through breaks, intros and speech instead of drifting.
+  liveSnrMinGain: 0.005,
   liveSnrMaxGain: 1.6,
   // Live Stage 1.5 fast banded circular DTW reranking on Stage 1 Top-K shortlist (~2ms 1-thread / ~0.4ms 6-worker)
-  liveDtwTopK: 10,
+  liveDtwTopK: 15,
   liveDtwBand: 14,
   liveFuseWDtw: 0.15,
-  liveFuseWDtwContrast: 0.10,
+  liveFuseWDtwContrast: 0.20,
+  // Long windows judged as ~10 s sub-windows (each song keeps its best one) do better with a
+  // lighter contrast-DTW share: the per-song minimum over sub-windows amplifies its noise.
+  liveSubWindowDtwTopK: 10,
+  liveSubWindowFuseWDtwContrast: 0.10,
   liveOutsideDtwPenalty: 1.5,
   windowRates: [0.9, 0.95, 1.0, 1.05, 1.1],
   windowSec: 6.0,
@@ -3419,6 +3425,22 @@ export function liveWantsKeyTracks(frames, cfg = DEFAULT_CONFIG) {
   return (cfg.keyTrackTopK ?? 0) > 0 && frames > Math.round(((cfg.liveSubWindowSec ?? 10) + 0.5) * POOLED_FPS);
 }
 
+/** Config for fusing one live update: sub-window updates use their own DTW shortlist & weight. */
+const subWindowCfgCache = new WeakMap();
+export function liveFusionConfig(cfg, subWindows) {
+  if (!subWindows) return cfg;
+  let c = subWindowCfgCache.get(cfg);
+  if (!c) {
+    c = {
+      ...cfg,
+      liveDtwTopK: cfg.liveSubWindowDtwTopK ?? cfg.liveDtwTopK,
+      liveFuseWDtwContrast: cfg.liveSubWindowFuseWDtwContrast ?? cfg.liveFuseWDtwContrast,
+    };
+    subWindowCfgCache.set(cfg, c);
+  }
+  return c;
+}
+
 export function sliceLiveWindow(audioFeat, start, end) {
   return sliceAudioFeat(audioFeat, start, end);
 }
@@ -4785,12 +4807,13 @@ export function matchPartialLive(audioFeat, db, cfg = DEFAULT_CONFIG, tempo = nu
   if (!liveTempoEnabled(cfg)) tempo = null; // fall back to cfg.partialRates for every song
   const ranges = liveSubWindowRanges(audioFeat.frames, cfg, audioFeat.startFrame || 0);
   const { penJoint, penMc } = computeHubnessPenalties(db.tracks, cfg);
+  const fuseCfg = liveFusionConfig(cfg, Boolean(ranges));
   const scoreAt = (rate) => {
     const perWin = evalLiveShardWindows(audioFeat, db.tracks, penJoint, penMc, cfg, rate, ranges);
-    const s1States = perWin.map((items) => selectLiveDtwShortlist(db.tracks, [items], cfg));
+    const s1States = perWin.map((items) => selectLiveDtwShortlist(db.tracks, [items], fuseCfg));
     const shortlistsPerWin = s1States.map((s) => s.shortlist);
     const dtwPerWin = evalLiveDtwShardWindows(audioFeat, db.tracks, shortlistsPerWin, cfg, ranges);
-    const lists = s1States.map((s, w) => mergeLiveWindowWithDtw(db.tracks, s, [dtwPerWin[w]], cfg));
+    const lists = s1States.map((s, w) => mergeLiveWindowWithDtw(db.tracks, s, [dtwPerWin[w]], fuseCfg));
     return { newest: lists[0], ranked: ranges ? combineLiveSubWindows(lists) : lists[0] };
   };
   const rate = tempo ? tempo.rate : null;
