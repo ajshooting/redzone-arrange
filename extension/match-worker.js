@@ -10,6 +10,7 @@
 import {
   DEFAULT_CONFIG,
   clearSessionCaches,
+  evalKeyTrackShard,
   evalLiveDtwShardWindows,
   evalLiveShardWindows,
   evalPartialShard,
@@ -84,6 +85,14 @@ self.onmessage = (event) => {
         msg.ranges || null
       );
       self.postMessage({ reqId, ok: true, dtwPerWindow });
+      return;
+    }
+
+    if (msg.type === "KEY_TRACK_SHARD") {
+      const feat = msg.final ? activeFeat : activeLiveFeat;
+      if (!shardDb || !feat) throw new Error("Key track state missing");
+      const keyTracks = evalKeyTrackShard(feat, shardDb.tracks, msg.requests, DEFAULT_CONFIG, !msg.final);
+      self.postMessage({ reqId, ok: true, keyTracks });
       return;
     }
 

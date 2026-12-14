@@ -106,6 +106,18 @@ export const DEFAULT_CONFIG = Object.freeze({
   fuseWDtw: 0.16,
   fuseWDtwContrast: 0.10,
   outsideStage2Penalty: 1.5,
+  // Whole-recording key track (fullKeyTrack) for the top songs of "whole" results, so key
+  // changes between loops show up in shiftPath instead of only those inside one loop.
+  keyTrackTopK: 5,
+  keyTrackBlockFrames: 30,
+  keyTrackKeyPenalty: 0.6,
+  keyTrackSyncPenalty: 0.4,
+  keyTrackDriftPenalty: 0.04,
+  keyTrackNullEmit: 0.4,
+  keyTrackNullPenalty: 0.3,
+  keyTrackMinRunBlocks: 2,
+  keyTrackMinSec: 4.0,
+  keyTrackLiveMinConfidence: 15,
 });
 
 const SQRT3_2 = 0.86602540378443864676; // sqrt(3) / 2 for 3-point DFT inside 12-point PFA
@@ -285,6 +297,7 @@ export function clearSessionCaches(db) {
       if (st.liveUnitCache) st.liveUnitCache.clear();
       if (st.liveWinCache) st.liveWinCache.clear();
       if (st.liveDtwCache) st.liveDtwCache.clear();
+      if (st.liveKeyCache) st.liveKeyCache.clear();
     }
     if (tr.loopedTrack) {
       for (const st of tr.loopedTrack.stretchCache.values()) {
@@ -3351,6 +3364,8 @@ export function matchPartial(audioFeat, db, cfg = DEFAULT_CONFIG, rate = null) {
     ranked.push({
       name: tracks[i].name,
       filename: tracks[i].filename,
+      globalIdx: i,
+      rate: details[i].bestRate,
       score,
       evidence: liveEvidence(zJoint[i], zMc[i], cfg),
       shift,
@@ -3391,6 +3406,11 @@ export function liveSubWindowRanges(frames, cfg = DEFAULT_CONFIG, startFrame = 0
   for (let s = frames - sub; s > 0; s -= hop) ranges.push([s, s + sub]);
   ranges.push([0, sub]);
   return ranges;
+}
+
+/** Live windows longer than one ~10 s sub-window also get whole-window key tracks. */
+export function liveWantsKeyTracks(frames, cfg = DEFAULT_CONFIG) {
+  return (cfg.keyTrackTopK ?? 0) > 0 && frames > Math.round(((cfg.liveSubWindowSec ?? 10) + 0.5) * POOLED_FPS);
 }
 
 export function sliceLiveWindow(audioFeat, start, end) {
@@ -3931,6 +3951,215 @@ function viterbiAlignedBlocks(
   }
 
   return { score: finalScore, dominantShift: domShift, bestLag, pathShifts, confirmedPath, modGain };
+}
+
+/**
+ * Key track over a whole recording for one song (used for the "whole" results).
+ *
+ * Stage 1 aligns ONE template loop inside the recording, so a key change between loops (the
+ * usual place for it) never shows up in its shift path. Here the recording is cut into ~1.4 s
+ * blocks, each correlated circularly with the looped template, and a Viterbi over
+ * (template phase, key) states follows the song through the whole recording: the key may
+ * change, the phase may drift by a frame (residual tempo error) or re-sync (inserted bars),
+ * and blocks where the song is not playing (intro, breaks, other material) fall to a null
+ * state. Returns the keys in playing order, or null when too little of the song was found.
+ */
+export function fullKeyTrack(audioFeat, track, rate, cfg = DEFAULT_CONFIG, blockFftCache = new Map(), liveCache = false) {
+  const T = audioFeat.frames;
+  const B = cfg.keyTrackBlockFrames ?? 30;
+  if (cfg.shifts.length !== 12) return null;
+  // Blocks sit on a global grid (multiples of B since the session start) so live updates reuse
+  // the emissions of finalized blocks.
+  const g0 = typeof audioFeat.startFrame === "number" ? audioFeat.startFrame : 0;
+  const firstG = Math.ceil(g0 / B) * B;
+  const nB = Math.max(0, Math.floor((g0 + T - firstG) / B));
+  if (nB < 2) return null;
+  const st = getStretchedTrack(track, rate);
+  const F = st.frames;
+  const NS = F * 12;
+  const penKey = cfg.keyTrackKeyPenalty ?? 0.6;
+  const penSync = cfg.keyTrackSyncPenalty ?? 0.4;
+  const penDrift = cfg.keyTrackDriftPenalty ?? 0.04;
+  const cNull = cfg.keyTrackNullEmit ?? 0.4;
+  const penNull = cfg.keyTrackNullPenalty ?? 0.3;
+  const stableEnd = liveCache && typeof audioFeat.stableEndFrame === "number" ? audioFeat.stableEndFrame : -1;
+  let cache = null;
+  if (liveCache) {
+    if (!st.liveKeyCache) st.liveKeyCache = new Map();
+    cache = st.liveKeyCache;
+  }
+
+  let dp = new Float64Array(NS);
+  let nx = new Float64Array(NS);
+  // predecessor state, or -1 = from the null state
+  const back = NS < 32767 ? new Int16Array(nB * NS) : new Int32Array(nB * NS);
+  const nullBack = new Int32Array(nB); // predecessor of the null state (-1 = null)
+  const pBest = new Float64Array(F); // best state per phase (any key)
+  const pIdx = new Int32Array(F);
+  const kBest = new Float64Array(12); // best state per key (any phase)
+  const kIdx = new Int32Array(12);
+  const eBuf = new Float32Array(NS);
+  const mBuf = new Float32Array(NS);
+  let nullV = 0.0;
+
+  for (let b = 0; b < nB; b++) {
+    const g = firstG + b * B;
+    const local = g - g0;
+    let e = null;
+    let hash = 0;
+    if (cache && g + B <= stableEnd) {
+      hash = hashAudioBlock(audioFeat, local, B);
+      const hit = cache.get(g);
+      if (hit && hit.hash === hash) e = hit.e;
+    }
+    if (!e) {
+      e = computeAlignedCircularBlock(audioFeat, st, local, B, g, cfg, blockFftCache, eBuf, mBuf).eJoint;
+      if (cache && g + B <= stableEnd) {
+        cache.set(g, { hash, e: e.slice() });
+        if (cache.size > (cfg.keyTrackCacheBlocks ?? 96)) cache.delete(cache.keys().next().value);
+      }
+    }
+    if (b === 0) {
+      for (let i = 0; i < NS; i++) dp[i] = e[i];
+      nullV = cNull;
+      nullBack[0] = -1;
+      continue;
+    }
+    let gBest = -Infinity;
+    let gIdx = 0;
+    kBest.fill(-Infinity);
+    for (let phi = 0, o = 0; phi < F; phi++, o += 12) {
+      let m = dp[o];
+      let mi = o;
+      for (let si = 0; si < 12; si++) {
+        const v = dp[o + si];
+        if (v > m) { m = v; mi = o + si; }
+        if (v > kBest[si]) { kBest[si] = v; kIdx[si] = o + si; }
+      }
+      pBest[phi] = m;
+      pIdx[phi] = mi;
+      if (m > gBest) { gBest = m; gIdx = mi; }
+    }
+    // Entries shared by every state: re-sync with a key change, or the song (re)starting.
+    let sv = gBest - penSync - penKey;
+    let sf = gIdx;
+    if (nullV - penNull > sv) { sv = nullV - penNull; sf = -1; }
+    const bOff = b * NS;
+    for (let phi = 0, o = 0; phi < F; phi++, o += 12) {
+      const oL = (phi === 0 ? F - 1 : phi - 1) * 12;
+      const oR = (phi === F - 1 ? 0 : phi + 1) * 12;
+      // Key change at this phase
+      let jv = pBest[phi] - penKey;
+      let jf = pIdx[phi];
+      if (sv > jv) { jv = sv; jf = sf; }
+      for (let si = 0; si < 12; si++) {
+        let v = dp[o + si];
+        let f = o + si;
+        const dl = dp[oL + si] - penDrift;
+        if (dl > v) { v = dl; f = oL + si; }
+        const dr = dp[oR + si] - penDrift;
+        if (dr > v) { v = dr; f = oR + si; }
+        // Re-sync (inserted or skipped bars) keeping the key
+        const ks = kBest[si] - penSync;
+        if (ks > v) { v = ks; f = kIdx[si]; }
+        if (jv > v) { v = jv; f = jf; }
+        nx[o + si] = e[o + si] + v;
+        back[bOff + o + si] = f;
+      }
+    }
+    const nullEnter = gBest - penNull;
+    if (nullV >= nullEnter) {
+      nullV = cNull + nullV;
+      nullBack[b] = -1;
+    } else {
+      nullV = cNull + nullEnter;
+      nullBack[b] = gIdx;
+    }
+    const tmp = dp; dp = nx; nx = tmp;
+  }
+
+  let cur = -1;
+  let best = nullV;
+  for (let i = 0; i < NS; i++) {
+    if (dp[i] > best) { best = dp[i]; cur = i; }
+  }
+  const states = new Int32Array(nB);
+  for (let b = nB - 1; b >= 0; b--) {
+    states[b] = cur;
+    if (b === 0) break;
+    cur = cur < 0 ? nullBack[b] : back[b * NS + cur];
+  }
+
+  // Keys of the matched blocks in playing order; a key must hold for >= 2 blocks to count.
+  const runs = [];
+  let matched = 0;
+  for (let b = 0; b < nB; b++) {
+    if (states[b] < 0) continue;
+    matched++;
+    const sh = cfg.shifts[states[b] % 12];
+    const last = runs[runs.length - 1];
+    if (last && last.shift === sh) last.blocks++;
+    else runs.push({ shift: sh, blocks: 1, startSec: (firstG - g0 + b * B) / POOLED_FPS });
+  }
+  if (matched < 3) return null;
+  const minRun = cfg.keyTrackMinRunBlocks ?? 2;
+  const kept = runs.filter((r) => r.blocks >= minRun);
+  const path = compressShiftPath((kept.length > 0 ? kept : runs).map((r) => r.shift));
+  const weight = new Map();
+  for (const r of runs) weight.set(r.shift, (weight.get(r.shift) || 0) + r.blocks);
+  let dominant = path[0];
+  for (const [sh, w] of weight) if (w > (weight.get(dominant) || 0)) dominant = sh;
+  return { path, dominant, matchedSec: (matched * B) / POOLED_FPS, gain: (best - nB * cNull) / nB, runs };
+}
+
+/**
+ * Key tracks for the requested songs of a shard ({ globalIdx, rate } entries; songs of other
+ * shards are skipped). Returns [{ globalIdx, path, dominant, matchedSec }].
+ */
+export function evalKeyTrackShard(audioFeat, shardTracks, requests, cfg = DEFAULT_CONFIG, liveCache = false) {
+  const byGlobal = new Map();
+  for (const tr of shardTracks) byGlobal.set(tr.globalIdx, tr);
+  const blockFftCache = new Map();
+  const out = [];
+  for (const req of requests) {
+    const tr = byGlobal.get(req.globalIdx);
+    if (!tr) continue;
+    const kt = fullKeyTrack(audioFeat, tr, req.rate || 1.0, cfg, blockFftCache, liveCache);
+    if (kt) out.push({ globalIdx: req.globalIdx, path: kt.path, dominant: kt.dominant, matchedSec: kt.matchedSec });
+  }
+  return out;
+}
+
+/**
+ * The songs that get key tracks: the top `keyTrackTopK` of a ranked list, and while monitoring
+ * (`live`) only those confident enough for the side panel to show a key-change path.
+ */
+export function keyTrackRequests(ranked, cfg = DEFAULT_CONFIG, live = false) {
+  const k = Math.min(ranked.length, cfg.keyTrackTopK ?? 0);
+  const minConf = live ? cfg.keyTrackLiveMinConfidence ?? 0 : 0;
+  const out = [];
+  for (let i = 0; i < k; i++) {
+    const r = ranked[i];
+    if (typeof r.globalIdx !== "number" || (r.confidence ?? 100) < minConf) continue;
+    out.push({ globalIdx: r.globalIdx, rate: r.rate || 1.0 });
+  }
+  return out;
+}
+
+/**
+ * Replace shift / shiftPath of ranked items by their whole-recording key tracks when enough of
+ * the song was found (keyTrackMinSec); other items keep their single-loop shift path.
+ */
+export function attachKeyTracks(ranked, keyTracks, cfg = DEFAULT_CONFIG) {
+  if (!keyTracks || keyTracks.length === 0) return ranked;
+  const byIdx = new Map();
+  for (const kt of keyTracks) byIdx.set(kt.globalIdx, kt);
+  const minSec = cfg.keyTrackMinSec ?? 4.0;
+  return ranked.map((r) => {
+    const kt = byIdx.get(r.globalIdx);
+    if (!kt || kt.matchedSec < minSec) return r;
+    return { ...r, shift: kt.path.length === 1 ? kt.path[0] : kt.dominant, shiftPath: kt.path };
+  });
 }
 
 /**
@@ -4533,6 +4762,8 @@ export function mergeLiveWindowWithDtw(tracksMeta, s1State, dtwItemLists, cfg = 
     ranked[i] = {
       name: tracksMeta[i].name,
       filename: tracksMeta[i].filename,
+      globalIdx: i,
+      rate: it.rate ?? 1.0,
       score,
       evidence,
       shift,
@@ -4565,6 +4796,10 @@ export function matchPartialLive(audioFeat, db, cfg = DEFAULT_CONFIG, tempo = nu
     const tops = new Map([[rate, plan.currentTop]]);
     for (const p of probeTempoShard(newestFeat, db.tracks, penJoint, cfg, plan.idxs, plan.rates)) tops.set(p.rate, p.top);
     if (tempo.update(tSec, tops) !== rate) res = scoreAt(tempo.rate);
+  }
+  if (liveWantsKeyTracks(audioFeat.frames, cfg)) {
+    const kts = evalKeyTrackShard(audioFeat, db.tracks, keyTrackRequests(res.ranked, cfg, true), cfg, true);
+    return attachKeyTracks(res.ranked, kts, cfg);
   }
   return res.ranked;
 }
@@ -4683,7 +4918,8 @@ export function matchFinal(audioFeat, db, cfg = DEFAULT_CONFIG, onProgress = nul
     dtwItemLists = [evalStage2DtwShard(audioFeat, tracks, s1b.detailsByIdx, stage1Merged.shortlist, cfg)];
   }
 
-  return mergeFinalShards(tracks, stage1Merged, dtwItemLists, useMultiWin, cfg);
+  const ranked = mergeFinalShards(tracks, stage1Merged, dtwItemLists, useMultiWin, cfg);
+  return attachKeyTracks(ranked, evalKeyTrackShard(audioFeat, tracks, keyTrackRequests(ranked, cfg), cfg), cfg);
 }
 
 // ============================================================================
@@ -4761,6 +4997,8 @@ export function mergePartialShards(tracksMeta, shardItemLists, cfg = DEFAULT_CON
     ranked.push({
       name: tracksMeta[i].name,
       filename: tracksMeta[i].filename,
+      globalIdx: i,
+      rate: it.rate ?? 1.0,
       score,
       evidence: liveEvidence(zJoint[i], zMc[i], cfg),
       shift,
@@ -5291,6 +5529,8 @@ export function mergeFinalShards(
     ranked.push({
       name: tracksMeta[i].name,
       filename: tracksMeta[i].filename,
+      globalIdx: i,
+      rate: details[i].bestRate,
       score,
       shift,
       shiftPath,
@@ -5301,3 +5541,4 @@ export function mergeFinalShards(
   ranked.sort((a, b) => a.score - b.score);
   return attachConfidence(ranked);
 }
+

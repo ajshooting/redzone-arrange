@@ -21,15 +21,18 @@ import {
 import {
   DEFAULT_CONFIG,
   applyPiecewiseShift,
+  attachKeyTracks,
   clearSessionCaches,
   combineLiveSubWindows,
   compressShiftPath,
   computeHubnessPenalties,
   createLiveSmoother,
   createLiveTempo,
+  evalKeyTrackShard,
   evalLiveDtwShardWindows,
   evalLiveShardWindows,
   evalPartialShard,
+  keyTrackRequests,
   liveSubWindowRanges,
   liveTempoProbePlan,
   evalStage1aShard,
@@ -430,6 +433,51 @@ log("PASS: StreamingAudioExtractor exact batch parity, non-destructive partial s
   );
   log(`PASS: 30s Overlap-Save 2D-FFT recovery (${longFinal[0].name}, path=${JSON.stringify(longFinal[0].shiftPath)}, conf=${longFinal[0].confidence}%)`);
 
+  // Key change BETWEEN loops (loops 1-2 at +3, loop 3 at +4): Stage 1 aligns a single loop, so
+  // only the whole-recording key track can report it.
+  {
+    const F = target.frames;
+    const nLoop = 3 * F;
+    const bAll = new Float32Array(12 * nLoop);
+    const bMel = new Float32Array(12 * nLoop);
+    const bCon = new Float32Array(12 * nLoop);
+    const bDtw = new Float32Array(12 * nLoop);
+    for (let i = 0; i < 12 * nLoop; i++) {
+      const r = rand() * 0.12;
+      bAll[i] = r;
+      bMel[i] = r;
+      bCon[i] = r * 0.5;
+      bDtw[i] = r;
+    }
+    for (let t = 0; t < nLoop; t++) {
+      const sh = t < 2 * F ? 3 : 4;
+      for (let p = 0; p < 12; p++) {
+        const sp = (p - sh + 12) % 12;
+        const dst = p * nLoop + t;
+        const src = sp * F + (t % F);
+        bAll[dst] += target.weighted[src];
+        bMel[dst] += target.melody[src];
+        bCon[dst] += target.contrast[src];
+        bDtw[dst] += target.weighted[src];
+      }
+    }
+    const loopFeat = {
+      allCorr: normalizeFramewise(bAll, nLoop),
+      melodyCorr: normalizeFramewise(bMel, nLoop),
+      melodyContrast: normalizeFramewise(bCon, nLoop),
+      dtwChroma: normalizeFramewise(filterTopKChroma(bDtw, nLoop, 3), nLoop),
+      frames: nLoop,
+      durationSec: nLoop / POOLED_FPS,
+    };
+    const loopFinal = matchFinal(loopFeat, db);
+    clearSessionCaches(db);
+    assert(
+      loopFinal[0].name === target.name && JSON.stringify(loopFinal[0].shiftPath) === JSON.stringify([3, 4]),
+      `between-loop key change not reported: ${JSON.stringify(loopFinal[0])}`
+    );
+    log(`PASS: whole-recording key track reports a key change between loops (${loopFinal[0].name}, path=${JSON.stringify(loopFinal[0].shiftPath)})`);
+  }
+
   // 9. 4-shard round-robin parallel API bit-exact parity with single-thread matchPartial & matchFinal
   const { header: shardHeader } = parseFingerprintsHeader(fpBuf);
   const metaList = shardHeader.tracks.map((m) => ({
@@ -497,7 +545,13 @@ log("PASS: StreamingAudioExtractor exact batch parity, non-destructive partial s
       DEFAULT_CONFIG
     )
   );
-  const shardFinal = mergeFinalShards(metaList, mergedS1, dtwRes, useWin, DEFAULT_CONFIG);
+  const shardRanked = mergeFinalShards(metaList, mergedS1, dtwRes, useWin, DEFAULT_CONFIG);
+  const ktReqs = keyTrackRequests(shardRanked, DEFAULT_CONFIG);
+  const shardFinal = attachKeyTracks(
+    shardRanked,
+    shardDbs.flatMap((sdb) => evalKeyTrackShard(longFeat, sdb.tracks, ktReqs, DEFAULT_CONFIG)),
+    DEFAULT_CONFIG
+  );
   for (let i = 0; i < longFinal.length; i++) {
     assert(
       longFinal[i].name === shardFinal[i].name &&
@@ -631,14 +685,25 @@ log("PASS: StreamingAudioExtractor exact batch parity, non-destructive partial s
     const lists = s1States.map((s, w) =>
       mergeLiveWindowWithDtw(metaList, s, dtwByShard.map((r) => r[w]), DEFAULT_CONFIG)
     );
-    const sharded = combineLiveSubWindows(lists);
+    const combined = combineLiveSubWindows(lists);
+    const sharded = attachKeyTracks(
+      combined,
+      shardDbs.flatMap((sdb) => evalKeyTrackShard(feat, sdb.tracks, keyTrackRequests(combined, DEFAULT_CONFIG, true), DEFAULT_CONFIG, true)),
+      DEFAULT_CONFIG
+    );
 
     assert(single[0].name === target.name, `live 20s tick ${ti} expected ${target.name}, got ${single[0].name}`);
+    // The key change at global frame 250 (+2 -> +5) spans two loops of the 20 s window.
+    assert(
+      JSON.stringify(single[0].shiftPath) === JSON.stringify([2, 5]),
+      `live 20s tick ${ti} whole-window key track expected [2,5], got ${JSON.stringify(single[0].shiftPath)}`
+    );
     for (let i = 0; i < single.length; i++) {
       assert(
         single[i].name === sharded[i].name &&
           single[i].shift === sharded[i].shift &&
           single[i].confidence === sharded[i].confidence &&
+          JSON.stringify(single[i].shiftPath) === JSON.stringify(sharded[i].shiftPath) &&
           Math.abs(single[i].score - sharded[i].score) < 1e-12 &&
           Math.abs(single[i].evidence - sharded[i].evidence) < 1e-12,
         `4-shard live parity mismatch at tick ${ti} rank ${i}`
@@ -647,5 +712,5 @@ log("PASS: StreamingAudioExtractor exact batch parity, non-destructive partial s
   }
   clearSessionCaches(db);
   for (const sdb of shardDbs) clearSessionCaches(sdb);
-  log("PASS: 4-shard live pipeline (unit/window/DTW cache + Banded Circular DTW) bit-exact parity");
+  log("PASS: 4-shard live pipeline (unit/window/DTW/key-track cache + Banded Circular DTW) bit-exact parity, 20 s key track [2,5]");
 }

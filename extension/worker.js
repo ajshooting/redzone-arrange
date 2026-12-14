@@ -15,13 +15,16 @@
 import { StreamingAudioExtractor, TARGET_SR } from "./dsp.js";
 import {
   DEFAULT_CONFIG,
+  attachKeyTracks,
   clearSessionCaches,
   combineLiveSubWindows,
   computeHubnessPenalties,
   createLiveSmoother,
   createLiveTempo,
+  keyTrackRequests,
   liveTempoEnabled,
   liveTempoProbePlan,
+  liveWantsKeyTracks,
   liveSubWindowRanges,
   matchFinal,
   matchPartialLive,
@@ -224,7 +227,24 @@ async function runMatchPartial(feat, tSec) {
     // A tempo switch re-scores this update right away at the new rate.
     if ((await updateLiveTempo(newestFeat, res.newest, tSec)) !== rate) res = await scoreAt(liveTempo.rate);
   }
+  if (liveWantsKeyTracks(feat.frames, DEFAULT_CONFIG)) {
+    // Key changes across the whole window (between loops) for the top songs.
+    return attachKeyTracks(res.ranked, await runKeyTracks(keyTrackRequests(res.ranked, DEFAULT_CONFIG, true), false), DEFAULT_CONFIG);
+  }
   return res.ranked;
+}
+
+// Whole-recording key tracks of the requested songs, computed in the workers that hold them
+// (on the feature of the last FINAL_STAGE1A when `final`, else of the last live update).
+async function runKeyTracks(requests, final) {
+  if (requests.length === 0) return [];
+  const replies = await Promise.all(
+    pool
+      .map((entry) => ({ entry, mine: requests.filter((r) => entry.shardSet.has(r.globalIdx)) }))
+      .filter((x) => x.mine.length > 0)
+      .map((x) => sendWorkerReq(x.entry, { type: "KEY_TRACK_SHARD", requests: x.mine, final }))
+  );
+  return replies.flatMap((r) => r.keyTracks);
 }
 
 function lightLiveFeat(feat) {
@@ -328,7 +348,9 @@ async function runMatchFinal(feat, onProgress) {
     dtwItemLists = dtwReplies.map((r) => r.items);
   }
 
-  return mergeFinalShards(tracksMeta, stage1Merged, dtwItemLists, useMultiWin, DEFAULT_CONFIG);
+  const ranked = mergeFinalShards(tracksMeta, stage1Merged, dtwItemLists, useMultiWin, DEFAULT_CONFIG);
+  if (notify) notify("転調を確認中…", 94);
+  return attachKeyTracks(ranked, await runKeyTracks(keyTrackRequests(ranked, DEFAULT_CONFIG), true), DEFAULT_CONFIG);
 }
 
 self.onmessage = async (event) => {
