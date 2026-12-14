@@ -35,6 +35,7 @@ import {
   keyTrackRequests,
   liveSubWindowRanges,
   liveTempoProbePlan,
+  evalStage1aFullShard,
   evalStage1aShard,
   evalStage1bRefineShard,
   evalStage2DtwShard,
@@ -46,9 +47,11 @@ import {
   mergeLiveWindowWithDtw,
   mergePartialShards,
   mergeStage1AndSelectShortlist,
+  mergeStage1aFull,
   parseFingerprints,
   parseFingerprintsHeader,
   selectLiveDtwShortlist,
+  selectStage1FullTargets,
   selectStage1RefineTargets,
   shouldUseMultiWindow,
   subseqDtwScore,
@@ -509,11 +512,19 @@ log("PASS: StreamingAudioExtractor exact batch parity, non-destructive partial s
   }
 
   const s1a = shardDbs.map((sdb) => evalStage1aShard(longFeat, sdb.tracks, penJoint, penMc, DEFAULT_CONFIG));
-  const refineTargets = selectStage1RefineTargets(
-    s1a.map((x) => x.coarseItems),
-    metaList.length,
-    DEFAULT_CONFIG
-  );
+  let coarseLists = s1a.map((x) => x.coarseItems);
+  let offsets = null;
+  const fullTargets = selectStage1FullTargets(coarseLists, metaList.length, s1a.some((x) => x.prescreen), DEFAULT_CONFIG);
+  assert(fullTargets.length === DEFAULT_CONFIG.stage1PrescreenTopK, "30 s final should prescreen then run the full pass");
+  if (fullTargets.length > 0) {
+    const fullItems = shardDbs.map((sdb, w) =>
+      evalStage1aFullShard(longFeat, sdb.tracks, s1a[w], fullTargets.filter((idx) => idx % W === w), penJoint, penMc, DEFAULT_CONFIG)
+    );
+    const merged = mergeStage1aFull(coarseLists, fullItems);
+    coarseLists = merged.coarseItemLists;
+    offsets = { offJ: merged.offJ, offM: merged.offM };
+  }
+  const refineTargets = selectStage1RefineTargets(coarseLists, metaList.length, DEFAULT_CONFIG);
   const s1b = shardDbs.map((sdb, w) =>
     evalStage1bRefineShard(
       longFeat,
@@ -522,7 +533,8 @@ log("PASS: StreamingAudioExtractor exact batch parity, non-destructive partial s
       refineTargets.filter((idx) => idx % W === w),
       penJoint,
       penMc,
-      DEFAULT_CONFIG
+      DEFAULT_CONFIG,
+      offsets
     )
   );
   const useWin = shouldUseMultiWindow(longFeat, DEFAULT_CONFIG);

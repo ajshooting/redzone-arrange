@@ -20,6 +20,7 @@ import {
   fftRadix2,
   fftRadix2NoBitRev,
   fftSmooth,
+  filterTopKChroma,
   getPfaPlan,
   getTwiddles,
   nextPow2,
@@ -49,6 +50,11 @@ export const DEFAULT_CONFIG = Object.freeze({
   anchorRates: [0.92, 1.0, 1.08],
   rateStep: 0.04,
   stage1RefineTopK: 24,
+  // Final Stage 1a runs in two passes: every song with only 2 Viterbi blocks (a cheap prescreen
+  // that keeps the true song within the top ~12 even at +-8 % tempo), then the full
+  // modulation-aware block count for the top stage1PrescreenTopK songs. 0 disables it.
+  stage1PrescreenBlocks: 2,
+  stage1PrescreenTopK: 48,
   // Live matching scores every song at ONE tempo shared by the whole session (tracked across
   // updates by createLiveTempo) instead of letting each song pick its own best tempo: per-song
   // tempo freedom mostly let wrong songs match by chance. partialRates is the untracked default.
@@ -4898,10 +4904,19 @@ export function matchFinal(audioFeat, db, cfg = DEFAULT_CONFIG, onProgress = nul
 
   const { penJoint, penMc } = computeHubnessPenalties(tracks, cfg);
   const s1a = evalStage1aShard(audioFeat, tracks, penJoint, penMc, cfg);
-  const refineTargets = selectStage1RefineTargets([s1a.coarseItems], n, cfg);
+  let coarseLists = [s1a.coarseItems];
+  let offsets = null;
+  const fullTargets = selectStage1FullTargets(coarseLists, n, s1a.prescreen, cfg);
+  if (fullTargets.length > 0) {
+    const fullItems = evalStage1aFullShard(audioFeat, tracks, s1a, fullTargets, penJoint, penMc, cfg);
+    const merged = mergeStage1aFull(coarseLists, [fullItems]);
+    coarseLists = merged.coarseItemLists;
+    offsets = { offJ: merged.offJ, offM: merged.offM };
+  }
+  const refineTargets = selectStage1RefineTargets(coarseLists, n, cfg);
 
   if (notify && refineTargets.length > 0) notify("上位候補のテンポ微調整中…", 42);
-  const s1b = evalStage1bRefineShard(audioFeat, tracks, s1a, refineTargets, penJoint, penMc, cfg);
+  const s1b = evalStage1bRefineShard(audioFeat, tracks, s1a, refineTargets, penJoint, penMc, cfg, offsets);
 
   const useMultiWin = shouldUseMultiWindow(audioFeat, cfg);
   let winResults = null;
@@ -5066,18 +5081,115 @@ export function evalStage1aShard(audioFeat, shardTracks, penJoint, penMc, cfg = 
     return m;
   });
 
+  const prescreen = usePrescreen(cfg);
+  const passCfg = prescreen ? prescreenConfig(cfg) : cfg;
   for (let k = 0; k < shardTracks.length; k++) {
     const tr = shardTracks[k];
     const gIdx = tr.globalIdx;
     const st = createAlignmentState();
-    evalTrackMultiRateAudioStretched(audioFeatsByR, rates, tr, cfg, st, audioFftCachesByR);
+    evalTrackMultiRateAudioStretched(audioFeatsByR, rates, tr, passCfg, st, audioFftCachesByR);
+    st.full = !prescreen;
     statesByIdx.set(gIdx, st);
     coarseItems[k] = {
       globalIdx: gIdx,
       coarseScore: 0.65 * (st.bestJoint - penJoint[gIdx]) + 0.35 * (st.bestMc - penMc[gIdx]),
     };
   }
-  return { useCoarseToFine, circular: false, statesByIdx, audioStretchCache, audioFftCachesByKey, coarseItems };
+  return {
+    useCoarseToFine,
+    circular: false,
+    prescreen,
+    rates,
+    audioFeatsByR,
+    audioFftCachesByR,
+    statesByIdx,
+    audioStretchCache,
+    audioFftCachesByKey,
+    coarseItems,
+  };
+}
+
+function usePrescreen(cfg) {
+  const pb = cfg.stage1PrescreenBlocks ?? 0;
+  return (cfg.stage1PrescreenTopK ?? 0) > 0 && pb >= 1 && pb < (cfg.viterbiMaxBlocks ?? 7) && cfg.enableModulation;
+}
+
+function prescreenConfig(cfg) {
+  const pb = cfg.stage1PrescreenBlocks;
+  return { ...cfg, viterbiMaxBlocks: pb, viterbiMinBlocks: Math.min(pb, cfg.viterbiMinBlocks) };
+}
+
+/**
+ * Coordinator: songs that get the full-block Stage 1a pass after the prescreen (empty when the
+ * shards did not prescreen, e.g. short looped recordings).
+ */
+export function selectStage1FullTargets(coarseItemLists, nTracks, prescreened, cfg = DEFAULT_CONFIG) {
+  if (!prescreened) return [];
+  const all = [];
+  for (const list of coarseItemLists) for (const it of list) all.push([it.globalIdx, it.coarseScore]);
+  all.sort((a, b) => b[1] - a[1] || a[0] - b[0]);
+  return all.slice(0, Math.min(nTracks, cfg.stage1PrescreenTopK)).map((x) => x[0]);
+}
+
+/**
+ * Full-block Stage 1a for the shard's songs among `targetGlobalIdxs` (after the prescreen).
+ * Replaces their states and returns, per song, the score change vs. the prescreen and the new
+ * coarse score.
+ */
+export function evalStage1aFullShard(audioFeat, shardTracks, stage1aCtx, targetGlobalIdxs, penJoint, penMc, cfg = DEFAULT_CONFIG) {
+  const want = new Set(targetGlobalIdxs);
+  const out = [];
+  if (!stage1aCtx.prescreen) return out;
+  for (const tr of shardTracks) {
+    const gIdx = tr.globalIdx;
+    if (!want.has(gIdx)) continue;
+    const pre = stage1aCtx.statesByIdx.get(gIdx);
+    const st = createAlignmentState();
+    evalTrackMultiRateAudioStretched(stage1aCtx.audioFeatsByR, stage1aCtx.rates, tr, cfg, st, stage1aCtx.audioFftCachesByR);
+    st.full = true;
+    stage1aCtx.statesByIdx.set(gIdx, st);
+    out.push({
+      globalIdx: gIdx,
+      dJ: st.bestJoint - pre.bestJoint,
+      dM: st.bestMc - pre.bestMc,
+      coarseScore: 0.65 * (st.bestJoint - penJoint[gIdx]) + 0.35 * (st.bestMc - penMc[gIdx]),
+    });
+  }
+  return out;
+}
+
+function medianOf(vals) {
+  if (vals.length === 0) return 0.0;
+  const v = vals.slice().sort((a, b) => a - b);
+  const m = v.length >> 1;
+  return v.length % 2 ? v[m] : 0.5 * (v[m - 1] + v[m]);
+}
+
+/**
+ * Coordinator: after the full pass, songs left at the prescreen get its median score change
+ * (offJ / offM) so all songs share one scale; returns those offsets and the merged coarse lists.
+ */
+export function mergeStage1aFull(preCoarseLists, fullReplyLists) {
+  const full = new Map();
+  const dJ = [];
+  const dM = [];
+  for (const list of fullReplyLists) {
+    for (const it of list) {
+      full.set(it.globalIdx, it.coarseScore);
+      dJ.push(it.dJ);
+      dM.push(it.dM);
+    }
+  }
+  const offJ = medianOf(dJ);
+  const offM = medianOf(dM);
+  const coarseShift = 0.65 * offJ + 0.35 * offM;
+  const coarseItemLists = preCoarseLists.map((list) =>
+    list.map((it) => ({
+      globalIdx: it.globalIdx,
+      coarseScore: full.has(it.globalIdx) ? full.get(it.globalIdx) : it.coarseScore + coarseShift,
+    }))
+  );
+  return { offJ, offM, coarseItemLists };
 }
 
 /**
@@ -5112,9 +5224,17 @@ export function evalStage1bRefineShard(
   targetGlobalIdxs,
   penJoint,
   penMc,
-  cfg = DEFAULT_CONFIG
+  cfg = DEFAULT_CONFIG,
+  offsets = null
 ) {
   const { useCoarseToFine, circular, statesByIdx, audioStretchCache, audioFftCachesByKey } = stage1aCtx;
+  if (stage1aCtx.prescreen && offsets) {
+    for (const st of statesByIdx.values()) {
+      if (st.full) continue;
+      st.bestJoint += offsets.offJ;
+      st.bestMc += offsets.offM;
+    }
+  }
 
   if (useCoarseToFine && targetGlobalIdxs && targetGlobalIdxs.length > 0) {
     const targetSet = new Set(targetGlobalIdxs);
@@ -5542,3 +5662,46 @@ export function mergeFinalShards(
   return attachConfidence(ranked);
 }
 
+/**
+ * Warm-up for a shard worker: steps that run every final-stage code path once on a short
+ * synthetic recording (a template looped to 30 s with a key change), so the first real
+ * "stop and finalize" of a session runs optimized code instead of paying for JIT compilation
+ * in every worker (measured: the first final took ~2-3x longer than later ones).
+ * Run one step per task so live requests can interleave. Only template-derived caches (which
+ * do not depend on the recording) are filled; session caches are not touched.
+ */
+export function finalWarmUpSteps(shardTracks, penJoint, penMc, cfg = DEFAULT_CONFIG) {
+  const sub = shardTracks.slice(0, Math.min(4, shardTracks.length));
+  if (sub.length === 0) return [];
+  const src = sub[0];
+  const F = src.frames;
+  const T = Math.round(30 * POOLED_FPS); // > 512 frames: the Overlap-Save path of long recordings
+  const tile = (arr, half) => {
+    const out = new Float32Array(12 * T);
+    for (let t = 0; t < T; t++) {
+      const sh = t < (T >> 1) ? 0 : half;
+      for (let p = 0; p < 12; p++) out[((p + sh) % 12) * T + t] = arr[p * F + (t % F)];
+    }
+    return normalizeFramewise(out, T);
+  };
+  const feat = {
+    allCorr: tile(src.weighted, 2),
+    melodyCorr: tile(src.melody, 2),
+    melodyContrast: tile(src.contrast, 2),
+    dtwChroma: normalizeFramewise(filterTopKChroma(tile(src.weighted, 2), T, 3), T),
+    frames: T,
+    durationSec: T / POOLED_FPS,
+    startFrame: 0,
+    stableEndFrame: T,
+  };
+  const ids = sub.map((t) => t.globalIdx);
+  const ctx = {};
+  return [
+    () => { ctx.s1a = evalStage1aShard(feat, sub, penJoint, penMc, cfg); },
+    () => { evalStage1aFullShard(feat, sub, ctx.s1a, ids.slice(0, 2), penJoint, penMc, cfg); },
+    () => { ctx.s1b = evalStage1bRefineShard(feat, sub, ctx.s1a, ids, penJoint, penMc, cfg, { offJ: 0, offM: 0 }); },
+    () => { evalWindowShard(feat, sub, ctx.s1b.detailsByIdx, penJoint, penMc, cfg); },
+    () => { evalStage2DtwShard(feat, sub, ctx.s1b.detailsByIdx, ids, cfg); },
+    () => { evalKeyTrackShard(feat, sub, [{ globalIdx: ids[0], rate: 1.0 }], cfg); },
+  ];
+}

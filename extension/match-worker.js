@@ -14,10 +14,12 @@ import {
   evalLiveDtwShardWindows,
   evalLiveShardWindows,
   evalPartialShard,
+  evalStage1aFullShard,
   evalStage1aShard,
   evalStage1bRefineShard,
   evalStage2DtwShard,
   evalWindowShard,
+  finalWarmUpSteps,
   parseFingerprints,
   probeTempoShard,
 } from "./matcher.js";
@@ -31,6 +33,21 @@ let activeFeat = null;
 let activeLiveFeat = null;
 let stage1aCtx = null;
 let detailsByIdx = null;
+
+// JIT warm-up of the final stages, one step per task shortly after INIT_SHARD (see
+// finalWarmUpSteps in matcher.js); requests that arrive in between are served first.
+let warmSteps = [];
+function runWarmStep() {
+  const step = warmSteps.shift();
+  if (!step) return;
+  try {
+    step();
+  } catch {
+    warmSteps = [];
+    return;
+  }
+  setTimeout(runWarmStep, 0);
+}
 
 self.onmessage = (event) => {
   const msg = event.data;
@@ -47,6 +64,8 @@ self.onmessage = (event) => {
       stage1aCtx = null;
       detailsByIdx = null;
       self.postMessage({ reqId, ok: true, count: shardDb.tracks.length });
+      warmSteps = finalWarmUpSteps(shardDb.tracks, penJoint, penMc, DEFAULT_CONFIG);
+      setTimeout(runWarmStep, 200);
       return;
     }
 
@@ -108,7 +127,22 @@ self.onmessage = (event) => {
       activeFeat = msg.feat;
       detailsByIdx = null;
       stage1aCtx = evalStage1aShard(activeFeat, shardDb.tracks, penJoint, penMc, DEFAULT_CONFIG);
-      self.postMessage({ reqId, ok: true, coarseItems: stage1aCtx.coarseItems });
+      self.postMessage({ reqId, ok: true, coarseItems: stage1aCtx.coarseItems, prescreen: stage1aCtx.prescreen === true });
+      return;
+    }
+
+    if (msg.type === "FINAL_STAGE1A_FULL") {
+      if (!shardDb || !stage1aCtx || !activeFeat) throw new Error("Stage 1a state missing");
+      const fullItems = evalStage1aFullShard(
+        activeFeat,
+        shardDb.tracks,
+        stage1aCtx,
+        msg.targetGlobalIdxs,
+        penJoint,
+        penMc,
+        DEFAULT_CONFIG
+      );
+      self.postMessage({ reqId, ok: true, fullItems });
       return;
     }
 
@@ -121,7 +155,8 @@ self.onmessage = (event) => {
         msg.targetGlobalIdxs,
         penJoint,
         penMc,
-        DEFAULT_CONFIG
+        DEFAULT_CONFIG,
+        msg.offsets || null
       );
       detailsByIdx = res.detailsByIdx;
       stage1aCtx = null; // Release per-query audio FFT cache & mutable states immediately

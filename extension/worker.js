@@ -31,9 +31,11 @@ import {
   mergeFinalShards,
   mergeLiveWindowWithDtw,
   mergeStage1AndSelectShortlist,
+  mergeStage1aFull,
   parseFingerprints,
   parseFingerprintsHeader,
   selectLiveDtwShortlist,
+  selectStage1FullTargets,
   selectStage1RefineTargets,
   shouldUseMultiWindow,
   sliceLiveWindow,
@@ -294,18 +296,31 @@ async function runMatchFinal(feat, onProgress) {
   const s1aReplies = await Promise.all(
     pool.map((entry) => sendWorkerReq(entry, { type: "FINAL_STAGE1A", feat }))
   );
-  const refineTargets = selectStage1RefineTargets(
-    s1aReplies.map((r) => r.coarseItems),
-    n,
-    DEFAULT_CONFIG
-  );
+  let coarseLists = s1aReplies.map((r) => r.coarseItems);
+  let offsets = null;
+  // Full-block pass for the prescreen's top songs (see stage1PrescreenTopK in matcher.js)
+  const fullTargets = selectStage1FullTargets(coarseLists, n, s1aReplies.some((r) => r.prescreen), DEFAULT_CONFIG);
+  if (fullTargets.length > 0) {
+    const fullReplies = await Promise.all(
+      pool.map((entry) =>
+        sendWorkerReq(entry, {
+          type: "FINAL_STAGE1A_FULL",
+          targetGlobalIdxs: fullTargets.filter((idx) => entry.shardSet.has(idx)),
+        })
+      )
+    );
+    const merged = mergeStage1aFull(coarseLists, fullReplies.map((r) => r.fullItems));
+    coarseLists = merged.coarseItemLists;
+    offsets = { offJ: merged.offJ, offM: merged.offM };
+  }
+  const refineTargets = selectStage1RefineTargets(coarseLists, n, DEFAULT_CONFIG);
 
   // Stage 1 Pass 1b (top-24 neighbor-rate refinement & state finalization across shard workers)
   if (notify) notify("上位候補のテンポ微調整中…", 42);
   const s1bReplies = await Promise.all(
     pool.map((entry) => {
       const localTargets = refineTargets.filter((idx) => entry.shardSet.has(idx));
-      return sendWorkerReq(entry, { type: "FINAL_STAGE1B", targetGlobalIdxs: localTargets });
+      return sendWorkerReq(entry, { type: "FINAL_STAGE1B", targetGlobalIdxs: localTargets, offsets });
     })
   );
 
