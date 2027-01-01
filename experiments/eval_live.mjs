@@ -91,10 +91,26 @@ let inferLabel = function inferLabelFromFileName(fileName) {
   return best ? best.file : null;
 };
 
+function buildAtempoFilter(tempo) {
+  if (Math.abs(tempo - 1) < 1e-6) return [];
+  const parts = [];
+  let rem = tempo;
+  while (rem < 0.5) {
+    parts.push("atempo=0.5");
+    rem /= 0.5;
+  }
+  while (rem > 2.0) {
+    parts.push("atempo=2.0");
+    rem /= 2.0;
+  }
+  parts.push(`atempo=${rem.toFixed(6)}`);
+  return ["-af", parts.join(",")];
+}
+
 function decode(file) {
   return new Promise((resolve, reject) => {
-    // --tempo: change the speed without changing the pitch (ffmpeg atempo)
-    const filter = opts.tempo !== 1 ? ["-af", `atempo=${opts.tempo}`] : [];
+    // --tempo: change the speed without changing the pitch (chains ffmpeg atempo for <0.5x or >2x)
+    const filter = buildAtempoFilter(opts.tempo);
     const p = spawn("ffmpeg", ["-v", "error", "-i", file, ...filter, "-ac", "1", "-ar", String(TARGET_SR), "-f", "f32le", "-"]);
     const chunks = [];
     p.stdout.on("data", (c) => chunks.push(c));
@@ -220,6 +236,7 @@ if (opts.collab > 0) {
 // ---- replay ----
 let n = 0, top1 = 0, top3 = 0, rr = 0, flips = 0, flipDen = 0, ms = 0;
 const latencies = [];
+const bpmHits = [];
 for (const [ci, clip] of clips.entries()) {
   const ext = new StreamingAudioExtractor(TARGET_SR, 120, opts.contrast);
   const smoother = createLiveSmoother(cfg);
@@ -247,7 +264,10 @@ for (const [ci, clip] of clips.entries()) {
     const label = segs[si].label;
     const rank = ranked.findIndex((r) => r.filename === label);
     n++, cn++;
-    if (rank === 0) top1++, hits++;
+    if (rank === 0) {
+      top1++, hits++;
+      if (typeof ranked[0].bpm === "number") bpmHits.push(ranked[0].bpm);
+    }
     if (rank >= 0 && rank < 3) top3++;
     if (rank >= 0) rr += 1 / (rank + 1);
     const top = ranked[0].filename;
@@ -260,6 +280,7 @@ for (const [ci, clip] of clips.entries()) {
 }
 
 const pct = (x) => `${(100 * x).toFixed(1)}%`;
+const medBpm = bpmHits.length ? bpmHits.slice().sort((a, b) => a - b)[bpmHits.length >> 1] : null;
 const setDesc = Object.keys(opts.set).length
   ? ` set ${Object.entries(opts.set).map(([k, v]) => `${k}=${v}`).join(" ")}`
   : "";
@@ -267,5 +288,6 @@ console.log(
   `window=${opts.window || "全体"}s step=${opts.step}s${opts.mod ? " mod" : ""}${opts.medley ? " medley" : ""}${opts.collab ? ` collab=${opts.collab}` : ""}${opts.tempo !== 1 ? ` tempo=${opts.tempo}` : ""}${setDesc}\n` +
     `  clips=${clips.length} updates=${n}  top1 ${pct(top1 / n)}  top3 ${pct(top3 / n)}  MRR ${(rr / n).toFixed(3)}` +
     `  flip ${pct(flips / Math.max(flipDen, 1))}  ${(ms / n).toFixed(0)} ms/update (1 thread)` +
+    (medBpm !== null ? `  medBPM ${medBpm.toFixed(1)}` : "") +
     (latencies.length ? `  switch ${(latencies.reduce((a, b) => a + b, 0) / latencies.length).toFixed(1)} s` : "")
 );

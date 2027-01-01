@@ -22,12 +22,13 @@ import { DEFAULT_CONFIG, matchFinal, parseFingerprints } from "../extension/matc
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 
-const opts = { mod: 0, crop: 0, dir: null, labelFile: null, verbose: false, limit: Infinity, set: {} };
+const opts = { mod: 0, crop: 0, tempo: 1, dir: null, labelFile: null, verbose: false, limit: Infinity, set: {} };
 for (let i = 2; i < process.argv.length; i++) {
   const a = process.argv[i];
   const next = () => process.argv[++i];
   if (a === "--mod") opts.mod = Number(next());
   else if (a === "--crop") opts.crop = Number(next());
+  else if (a === "--tempo") opts.tempo = Number(next());
   else if (a === "--dir") opts.dir = next();
   else if (a === "--label-file") opts.labelFile = next();
   else if (a === "--limit") opts.limit = Number(next());
@@ -72,9 +73,26 @@ if (opts.labelFile) {
   };
 }
 
+function buildAtempoFilter(tempo) {
+  if (Math.abs(tempo - 1) < 1e-6) return [];
+  const parts = [];
+  let rem = tempo;
+  while (rem < 0.5) {
+    parts.push("atempo=0.5");
+    rem /= 0.5;
+  }
+  while (rem > 2.0) {
+    parts.push("atempo=2.0");
+    rem /= 2.0;
+  }
+  parts.push(`atempo=${rem.toFixed(6)}`);
+  return ["-af", parts.join(",")];
+}
+
 function decode(file) {
   return new Promise((resolve, reject) => {
-    const p = spawn("ffmpeg", ["-v", "error", "-i", file, "-ac", "1", "-ar", String(TARGET_SR), "-f", "f32le", "-"]);
+    const filter = buildAtempoFilter(opts.tempo);
+    const p = spawn("ffmpeg", ["-v", "error", "-i", file, ...filter, "-ac", "1", "-ar", String(TARGET_SR), "-f", "f32le", "-"]);
     const chunks = [];
     p.stdout.on("data", (c) => chunks.push(c));
     p.on("error", reject);
@@ -92,6 +110,7 @@ const wrap = (x) => ((((x + 6) % 12) + 12) % 12) - 6;
 
 const audioDir = opts.dir ? path.resolve(opts.dir) : path.join(ROOT, "zone_sounds2");
 let n = 0, top1 = 0, top3 = 0, rr = 0, ms = 0, shown = 0;
+const bpmHits = [];
 for (const name of fs.readdirSync(audioDir).filter((f) => f.endsWith(".mp3")).sort()) {
   if (n >= opts.limit) break;
   const label = labelOf(name);
@@ -132,14 +151,18 @@ for (const name of fs.readdirSync(audioDir).filter((f) => f.endsWith(".mp3")).so
   if (rank >= 0 && rank < 3) top3++;
   if (rank >= 0) rr += 1 / (rank + 1);
   const top = ranked[0];
+  if (rank === 0 && typeof top.bpm === "number") bpmHits.push(top.bpm);
   const keyPath = top.shiftPath && top.shiftPath.length > 1 ? top.shiftPath : [top.shift];
   if (opts.mod && rank === 0 && keyPath.some((s, i) => i > 0 && wrap(s - keyPath[i - 1]) === wrap(opts.mod))) shown++;
   if (opts.verbose || rank !== 0) {
-    console.log(`${rank === 0 ? "ok" : "NG"} rank=${rank + 1} ${label.padEnd(16)} top=${top.name.padEnd(16)} conf=${String(top.confidence).padStart(2)} key=${keyPath.join(">")}  ${name.slice(0, 40)}`);
+    const bpmStr = typeof top.bpm === "number" ? ` bpm=${top.bpm.toFixed(1)}` : "";
+    console.log(`${rank === 0 ? "ok" : "NG"} rank=${rank + 1} ${label.padEnd(16)} top=${top.name.padEnd(16)} conf=${String(top.confidence).padStart(2)}${bpmStr} key=${keyPath.join(">")}  ${name.slice(0, 40)}`);
   }
 }
 const pct = (x) => `${(100 * x).toFixed(1)}%`;
+const medBpm = bpmHits.length ? bpmHits.slice().sort((a, b) => a - b)[bpmHits.length >> 1] : null;
 console.log(
-  `final${opts.mod ? ` mod=+${opts.mod}` : ""}${opts.crop ? ` crop=${opts.crop}s` : ""} clips=${n}  top1 ${pct(top1 / n)}  top3 ${pct(top3 / n)}  MRR ${(rr / n).toFixed(3)}  ${(ms / n).toFixed(0)} ms/clip (1 thread)` +
+  `final${opts.mod ? ` mod=+${opts.mod}` : ""}${opts.crop ? ` crop=${opts.crop}s` : ""}${opts.tempo !== 1 ? ` tempo=${opts.tempo}` : ""} clips=${n}  top1 ${pct(top1 / n)}  top3 ${pct(top3 / n)}  MRR ${(rr / n).toFixed(3)}  ${(ms / n).toFixed(0)} ms/clip (1 thread)` +
+    (medBpm !== null ? `  medBPM ${medBpm.toFixed(1)}` : "") +
     (opts.mod ? `  key change shown ${shown}/${top1}` : "")
 );
