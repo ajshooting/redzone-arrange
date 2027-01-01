@@ -22,6 +22,7 @@ const progressFillEl = document.getElementById("progressFill");
 const recordBtn = document.getElementById("recordBtn");
 const recordBtnText = document.getElementById("recordBtnText");
 const feedbackMsgEl = document.getElementById("feedbackMsg");
+const bpmBadgeEl = document.getElementById("bpmBadge");
 const resultPhaseEl = document.getElementById("resultPhase");
 const resultsListEl = document.getElementById("resultsList");
 const telemetryTextEl = document.getElementById("telemetryText");
@@ -142,6 +143,7 @@ worker.onmessage = (event) => {
     if (msg.silent) {
       resultPhaseEl.textContent = `無音 (${msg.durationSec.toFixed(1)}s)`;
       resultPhaseEl.classList.remove("is-final");
+      updateBpmBadge(null, true);
       return;
     }
     const winSec = msg.windowSec || 0;
@@ -150,6 +152,8 @@ worker.onmessage = (event) => {
     const lowConf = isLowConfidence(msg.top5);
     resultPhaseEl.textContent = `${modeLabel}${lowConf ? "・低確度" : ""} (${msg.durationSec.toFixed(1)}s)`;
     resultPhaseEl.classList.remove("is-final");
+    const estBpm = typeof msg.bpm === "number" ? msg.bpm : msg.top5 && msg.top5[0] ? msg.top5[0].bpm : null;
+    updateBpmBadge(estBpm, lowConf);
     renderResults(msg.top5, false);
     updateTelemetry(msg);
     return;
@@ -174,14 +178,18 @@ worker.onmessage = (event) => {
       showFeedback(msg.reason || "音声が検出されませんでした。");
       resultPhaseEl.textContent = "音声未検出";
       resultPhaseEl.classList.remove("is-final");
+      updateBpmBadge(null, true);
       return;
     }
     hideFeedback();
     const prefix = "全体確定";
-    resultPhaseEl.textContent = isLowConfidence(msg.top5)
+    const lowConf = isLowConfidence(msg.top5);
+    resultPhaseEl.textContent = lowConf
       ? `${prefix}・低確度 (${msg.durationSec.toFixed(1)}s)`
       : `${prefix} (${msg.durationSec.toFixed(1)}s)`;
     resultPhaseEl.classList.add("is-final");
+    const estBpm = typeof msg.bpm === "number" ? msg.bpm : msg.top5 && msg.top5[0] ? msg.top5[0].bpm : null;
+    updateBpmBadge(estBpm, lowConf);
     renderResults(msg.top5, true);
     updateTelemetry(msg);
     return;
@@ -334,6 +342,23 @@ function updateTelemetry(msg) {
   telemetryTextEl.textContent = `処理 ${totalMs}ms`;
 }
 
+function updateBpmBadge(bpm, lowConf) {
+  if (!bpmBadgeEl) return;
+  if (typeof bpm !== "number" || !Number.isFinite(bpm) || bpm <= 0) {
+    bpmBadgeEl.hidden = true;
+    bpmBadgeEl.textContent = "";
+    return;
+  }
+  const rounded = Math.round(bpm);
+  const ratio = bpm / 165.0;
+  bpmBadgeEl.textContent = lowConf ? `~${rounded} BPM` : `${rounded} BPM`;
+  bpmBadgeEl.title = `推定テンポ: ${bpm.toFixed(1)} BPM（標準165比 ×${ratio.toFixed(2)}）`;
+  const shifted = !lowConf && (bpm < 149 || bpm > 182);
+  bpmBadgeEl.classList.toggle("is-shifted", shifted);
+  bpmBadgeEl.classList.toggle("is-uncertain", Boolean(lowConf));
+  bpmBadgeEl.hidden = false;
+}
+
 // Below this top-1 confidence the answer is right only ~1 time in 5 (measured on live windows),
 // so the ranking is shown without the top-1 emphasis.
 const LOW_CONFIDENCE = 22;
@@ -359,10 +384,15 @@ function renderResults(top5, isFinal) {
   resultsListEl.textContent = "";
   resultsListEl.classList.toggle("is-uncertain", isLowConfidence(top5));
 
+  const top1Bpm = top5[0] && typeof top5[0].bpm === "number" ? top5[0].bpm : null;
+
   top5.forEach((item, idx) => {
     const li = document.createElement("li");
     li.className = idx === 0 ? "result-row is-top1" : "result-row";
-    li.title = "クリックして曲名をコピー";
+    const hasBpm = typeof item.bpm === "number" && Number.isFinite(item.bpm);
+    li.title = hasBpm
+      ? `クリックして曲名をコピー（推定 ${item.bpm.toFixed(1)} BPM）`
+      : "クリックして曲名をコピー";
 
     const topLine = document.createElement("div");
     topLine.className = "result-top-line";
@@ -382,6 +412,14 @@ function renderResults(top5, isFinal) {
 
     const meta = document.createElement("div");
     meta.className = "result-meta";
+
+    if (isFinal && idx > 0 && hasBpm && top1Bpm !== null && Math.abs(item.bpm - top1Bpm) >= 3.0) {
+      const bpmEl = document.createElement("span");
+      bpmEl.className = "result-bpm";
+      bpmEl.textContent = `${Math.round(item.bpm)}bpm`;
+      bpmEl.title = `推定テンポ: ${item.bpm.toFixed(1)} BPM`;
+      meta.append(bpmEl);
+    }
 
     const shiftEl = document.createElement("span");
     shiftEl.className = "result-shift";
@@ -719,6 +757,7 @@ async function startRecording({ auto = false } = {}) {
     renderEmptyResults("収音中… 2 秒ほどで候補が表示されます。");
     resultPhaseEl.textContent = "収音中...";
     resultPhaseEl.classList.remove("is-final");
+    updateBpmBadge(null, true);
     updateRecordButtonText();
 
     telemetryTextEl.textContent = "";

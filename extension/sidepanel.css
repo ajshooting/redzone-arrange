@@ -296,6 +296,41 @@ body {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
+  gap: 8px;
+}
+
+.results-title-group {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.bpm-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.bpm-badge.is-shifted {
+  border-color: rgba(229, 57, 69, 0.45);
+  background: rgba(229, 57, 69, 0.12);
+  color: #ffd5d8;
+}
+
+.bpm-badge.is-uncertain {
+  color: var(--text-muted);
+  border-color: var(--border);
+  background: transparent;
 }
 
 .section-title {
@@ -416,6 +451,12 @@ body {
 
 .result-shift {
   color: var(--text-muted);
+}
+
+.result-bpm {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  opacity: 0.85;
 }
 
 .result-conf {
