@@ -12,17 +12,20 @@
  *     Falls back seamlessly to single-thread matching if nested Workers are unavailable.
  */
 
-import { StreamingAudioExtractor, TARGET_SR } from "./dsp.js";
+import { POOLED_FPS, StreamingAudioExtractor, TARGET_SR } from "./dsp.js";
 import {
   DEFAULT_CONFIG,
   attachKeyTracks,
+  buildCanonicalTracksMeta,
   clearSessionCaches,
   combineLiveSubWindows,
   computeHubnessPenalties,
   createLiveSmoother,
   createLiveTempo,
+  finalizeUnrefinedStateItem,
   keyTrackRequests,
   liveFusionConfig,
+  liveSubWindowCacheKey,
   liveTempoEnabled,
   liveTempoProbePlan,
   liveWantsKeyTracks,
@@ -35,17 +38,24 @@ import {
   mergeStage1aFull,
   parseFingerprints,
   parseFingerprintsHeader,
+  pickLiveWideJumpRate,
+  selectFinalAnchorRatesFromWide,
   selectLiveDtwShortlist,
   selectStage1FullTargets,
   selectStage1RefineTargets,
+  shouldTriggerWideFromCore,
   shouldUseMultiWindow,
   sliceLiveWindow,
 } from "./matcher.js";
 
 let singleDb = null; // Used only when nested Worker pool is unavailable
-let tracksMeta = null; // Lightweight metadata for all 52 tracks (coordinator copy, ~5 KB)
+let tracksMeta = null; // Lightweight metadata for all tracks (coordinator copy, ~15 KB)
+let penJointGlobal = null;
+let penMcGlobal = null;
 let pool = null; // Array<{ worker, shardSet, pending: Map<number, {resolve, reject}> }>
 let nextReqId = 1;
+const liveCompletedWins = new Map(); // Completed anchored sub-window rankings (0 ms repeat in 20s/30s/whole)
+const LIVE_COMPLETED_CACHE_MAX = 96;
 
 let inputSr = 48000;
 let rollingMaxSec = 120;
@@ -171,82 +181,241 @@ async function initShardPool(buffer, metaList, penJoint, penMc) {
 }
 
 async function clearAllSessionCaches() {
+  liveCompletedWins.clear();
   if (singleDb) clearSessionCaches(singleDb);
   if (pool) {
     await Promise.all(pool.map((entry) => sendWorkerReq(entry, { type: "CLEAR_SESSION" }).catch(() => {})));
   }
 }
 
-async function runMatchPartial(feat, tSec) {
+/**
+ * Dynamic work-stealing batch dispatcher across `pool`.
+ * Fast P-core workers automatically pull more batches than E-core workers, eliminating tail
+ * stragglers and static-shard collisions while preserving deterministic order-independent results.
+ */
+async function dispatchBatches(items, batchSize, makeMsg) {
+  if (!items || items.length === 0) return [];
+  const batches = [];
+  for (let i = 0; i < items.length; i += batchSize) {
+    batches.push(items.slice(i, i + batchSize));
+  }
+  const results = new Array(batches.length);
+  let nextIdx = 0;
+  const runWorker = async (entry) => {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= batches.length) break;
+      results[idx] = await sendWorkerReq(entry, makeMsg(batches[idx]));
+    }
+  };
+  const nActive = Math.min(pool.length, batches.length);
+  await Promise.all(pool.slice(0, nActive).map(runWorker));
+  return results;
+}
+
+async function runMatchPartial(feat, tSec, curExt = null) {
   if (!pool) {
     return matchPartialLive(feat, singleDb, DEFAULT_CONFIG, liveTempo, tSec);
   }
   const tracking = liveTempoEnabled(DEFAULT_CONFIG);
-  // Long live windows are judged as ~10 s sub-windows (see liveSubWindowRanges in matcher.js).
-  const ranges = liveSubWindowRanges(feat.frames, DEFAULT_CONFIG, feat.startFrame || 0);
-  const fuseCfg = liveFusionConfig(DEFAULT_CONFIG, Boolean(ranges));
   const lightFeat = lightLiveFeat(feat);
   const scoreAt = async (rate) => {
-    const replies = await Promise.all(
-      pool.map((entry) => sendWorkerReq(entry, { type: "PARTIAL_LIVE_SHARD", feat: lightFeat, rate, ranges }))
-    );
-    const nWin = ranges ? ranges.length : 1;
-    const s1States = new Array(nWin);
-    const shortlistsPerWin = new Array(nWin);
-    let anyShortlist = false;
-    for (let w = 0; w < nWin; w++) {
-      const s1 = selectLiveDtwShortlist(
+    // Long live windows (including 120 s "whole") are judged as anchored circular sub-windows
+    // (10 s at normal speed, scaled up to 20 s for slow songs so enough bars stay in each window).
+    const ranges = liveSubWindowRanges(feat.frames, DEFAULT_CONFIG, feat.startFrame || 0, rate || 1.0);
+    const fuseCfg = liveFusionConfig(DEFAULT_CONFIG, Boolean(ranges));
+    if (!ranges) {
+      const replies = await Promise.all(
+        pool.map((entry) => sendWorkerReq(entry, { type: "PARTIAL_LIVE_SHARD", feat: lightFeat, rate, ranges: null }))
+      );
+      const s1 = selectLiveDtwShortlist(tracksMeta, replies.map((r) => r.itemsPerWindow[0]), fuseCfg);
+      let dtwReplies = null;
+      if (s1.shortlist.length > 0 && lightFeat.dtwChroma) {
+        dtwReplies = await Promise.all(
+          pool.map((entry) =>
+            sendWorkerReq(entry, { type: "PARTIAL_LIVE_DTW_SHARD", shortlistsPerWin: [s1.shortlist], ranges: null })
+          )
+        );
+      }
+      const list = mergeLiveWindowWithDtw(
         tracksMeta,
-        replies.map((r) => r.itemsPerWindow[w]),
+        s1,
+        dtwReplies ? dtwReplies.map((r) => r.dtwPerWindow[0]) : null,
         fuseCfg
       );
-      s1States[w] = s1;
-      shortlistsPerWin[w] = s1.shortlist;
-      if (s1.shortlist.length > 0) anyShortlist = true;
+      return { newest: list, ranked: list, ranges: null };
     }
-    let dtwReplies = null;
-    if (anyShortlist && lightFeat.dtwChroma) {
-      dtwReplies = await Promise.all(
-        pool.map((entry) =>
-          sendWorkerReq(entry, { type: "PARTIAL_LIVE_DTW_SHARD", shortlistsPerWin, ranges })
-        )
-      );
-    }
+
+    const nWin = ranges.length;
     const lists = new Array(nWin);
+    const missIdxs = [];
+    const missRanges = [];
+    const cacheMetas = new Array(nWin);
     for (let w = 0; w < nWin; w++) {
-      lists[w] = mergeLiveWindowWithDtw(
-        tracksMeta,
-        s1States[w],
-        dtwReplies ? dtwReplies.map((r) => r.dtwPerWindow[w]) : null,
-        fuseCfg
-      );
+      const meta = liveSubWindowCacheKey(feat, ranges[w][0], ranges[w][1], rate);
+      cacheMetas[w] = meta;
+      if (meta) {
+        let hit = liveCompletedWins.get(meta.key);
+        if (!hit && meta.ageFrames > 220) hit = liveCompletedWins.get(meta.anyKey);
+        if (hit && hit.hash === meta.hash) {
+          lists[w] = hit.list;
+          continue;
+        }
+      }
+      missIdxs.push(w);
+      missRanges.push(ranges[w]);
     }
-    return { newest: lists[0], ranked: ranges ? combineLiveSubWindows(lists) : lists[0] };
+
+    if (missRanges.length > 0) {
+      const replies = await Promise.all(
+        pool.map((entry) => sendWorkerReq(entry, { type: "PARTIAL_LIVE_SHARD", feat: lightFeat, rate, ranges: missRanges }))
+      );
+      const nMiss = missRanges.length;
+      const s1States = new Array(nMiss);
+      const shortlistsPerWin = new Array(nMiss);
+      let anyShortlist = false;
+      for (let j = 0; j < nMiss; j++) {
+        const s1 = selectLiveDtwShortlist(tracksMeta, replies.map((r) => r.itemsPerWindow[j]), fuseCfg);
+        s1States[j] = s1;
+        shortlistsPerWin[j] = s1.shortlist;
+        if (s1.shortlist.length > 0) anyShortlist = true;
+      }
+      let dtwReplies = null;
+      if (anyShortlist && lightFeat.dtwChroma) {
+        dtwReplies = await Promise.all(
+          pool.map((entry) =>
+            sendWorkerReq(entry, { type: "PARTIAL_LIVE_DTW_SHARD", shortlistsPerWin, ranges: missRanges })
+          )
+        );
+      }
+      for (let j = 0; j < nMiss; j++) {
+        const w = missIdxs[j];
+        const list = mergeLiveWindowWithDtw(
+          tracksMeta,
+          s1States[j],
+          dtwReplies ? dtwReplies.map((r) => r.dtwPerWindow[j]) : null,
+          fuseCfg
+        );
+        lists[w] = list;
+        const meta = cacheMetas[w];
+        if (meta) {
+          const entry = { hash: meta.hash, list };
+          liveCompletedWins.set(meta.key, entry);
+          liveCompletedWins.set(meta.anyKey, entry);
+          while (liveCompletedWins.size > LIVE_COMPLETED_CACHE_MAX) {
+            liveCompletedWins.delete(liveCompletedWins.keys().next().value);
+          }
+        }
+      }
+    }
+    return { newest: lists[0], ranked: combineLiveSubWindows(lists), ranges };
   };
-  const rate = tracking ? liveTempo.rate : null;
+
+  let rate = tracking ? liveTempo.rate : null;
   let res = await scoreAt(rate);
-  const topConf = res.newest[0]?.confidence ?? 0;
-  if (tracking && liveTempo.shouldProbe(tSec, topConf)) {
-    const newestFeat = ranges ? sliceLiveWindow(feat, ranges[0][0], ranges[0][1]) : feat;
-    // A tempo switch re-scores this update right away at the new rate.
-    if ((await updateLiveTempo(newestFeat, res.newest, tSec)) !== rate) res = await scoreAt(liveTempo.rate);
+  let topConf = res.newest[0]?.confidence ?? 0;
+
+  // Wide-BPM 2x discovery when not confidently locked (minimal cost on locked 165 BPM sessions)
+  let jumpedWide = false;
+  const liveWideMinF = DEFAULT_CONFIG.liveWideMinFrames ?? 120;
+  if (tracking && feat.frames >= liveWideMinF && liveTempo.shouldWideProbe(tSec, topConf)) {
+    liveTempo.markWideProbed(tSec);
+    const wideMaxF = Math.round(16.0 * POOLED_FPS);
+    const wideFeat =
+      feat.frames > wideMaxF ? sliceLiveWindow(feat, feat.frames - wideMaxF, feat.frames) : feat;
+    const wideLight = lightLiveFeat(wideFeat);
+    const wideReplies = await Promise.all(
+      pool.map((entry) => sendWorkerReq(entry, { type: "LIVE_WIDE_TEMPO_SHARD", feat: wideLight }))
+    );
+    const wideRates = wideReplies[0].wideRates;
+    const jumpRate = pickLiveWideJumpRate(
+      wideReplies.map((r) => r.results),
+      tracksMeta.length,
+      wideRates,
+      rate,
+      DEFAULT_CONFIG
+    );
+    if (jumpRate !== null) {
+      const candRes = await scoreAt(jumpRate);
+      const candConf = candRes.newest[0]?.confidence ?? 0;
+      if (candConf >= Math.max(topConf + 18, 45)) {
+        rate = liveTempo.jumpTo(jumpRate, tSec);
+        res = candRes;
+        topConf = candConf;
+        jumpedWide = true;
+      }
+    }
   }
-  if (liveWantsKeyTracks(feat.frames, DEFAULT_CONFIG)) {
-    // Key changes across the whole window (between loops) for the top songs.
-    return attachKeyTracks(res.ranked, await runKeyTracks(keyTrackRequests(res.ranked, DEFAULT_CONFIG, true), false), DEFAULT_CONFIG);
+
+  const refineLiveTopBpm = async (newestFeat, topItem, sameSec) => {
+    if (!topItem || DEFAULT_CONFIG.liveBpmRefineEnabled === false) return;
+    const targetSec = Math.min(24.0, Math.max(newestFeat.durationSec, sameSec));
+    let bpmFeat = newestFeat;
+    const maxF = Math.round(targetSec * POOLED_FPS);
+    if (feat.frames > newestFeat.frames && maxF > newestFeat.frames) {
+      bpmFeat =
+        feat.frames > maxF
+          ? sliceLiveWindow(feat, feat.frames - maxF, feat.frames)
+          : feat;
+    } else if (curExt && targetSec >= 12.0 && curExt.totalDurationSec >= 12.0 && newestFeat.durationSec < targetSec - 1.5) {
+      // Even in 10s fast-switching mode, pull up to 24s of the same locked song from the
+      // already-committed rolling ring buffer (~0.5ms) for sharp, jitter-free BPM estimation.
+      bpmFeat = curExt.extractFeatures(Math.min(targetSec, curExt.totalDurationSec));
+    }
+    const owner = pool.find((e) => e.shardSet.has(topItem.globalIdx)) || pool[0];
+    const ref = await sendWorkerReq(owner, {
+      type: "LIVE_BPM_REFINE",
+      feat: lightLiveFeat(bpmFeat),
+      globalIdx: topItem.globalIdx,
+      rate: liveTempo.rate,
+    });
+    if (ref && Number.isFinite(ref.rate)) liveTempo.setFineRate(ref.rate, tSec);
+  };
+
+  if (tracking && !jumpedWide && liveTempo.shouldProbe(tSec, topConf)) {
+    const newestFeat = res.ranges ? sliceLiveWindow(feat, res.ranges[0][0], res.ranges[0][1]) : feat;
+    const nextRate = await updateLiveTempo(newestFeat, res.newest, tSec);
+    if (Math.abs(nextRate - rate) > 1e-4) {
+      rate = nextRate;
+      res = await scoreAt(rate);
+      topConf = res.newest[0]?.confidence ?? 0;
+    }
+  }
+
+  if (tracking && res.newest[0]) {
+    const sameSec = liveTempo.noteTopTrack(res.newest[0].globalIdx, tSec);
+    if ((jumpedWide && topConf >= 30) || liveTempo.shouldRefineBpm(tSec, topConf)) {
+      const newestFeat = res.ranges ? sliceLiveWindow(feat, res.ranges[0][0], res.ranges[0][1]) : feat;
+      await refineLiveTopBpm(newestFeat, res.newest[0], sameSec);
+    }
+  }
+
+  if (tracking) {
+    const sessBpm = liveTempo.bpm;
+    const sessFine = liveTempo.fineRate;
+    return res.ranked.map((r) => ({ ...r, rate: sessFine, bpm: sessBpm }));
   }
   return res.ranked;
 }
 
-// Whole-recording key tracks of the requested songs, computed in the workers that hold them
-// (on the feature of the last FINAL_STAGE1A when `final`, else of the last live update).
+// Whole-recording key tracks of the requested songs:
+//   - final=true: dynamic 1-by-1 work-stealing across workers (eliminates shard collisions)
+//   - final=false (live): routed to each song's owning shard worker to keep liveKeyCache warm!
 async function runKeyTracks(requests, final) {
   if (requests.length === 0) return [];
+  if (final) {
+    const replies = await dispatchBatches(requests, 1, (batch) => ({
+      type: "KEY_TRACK_SHARD",
+      requests: batch,
+      final: true,
+    }));
+    return replies.flatMap((r) => r.keyTracks);
+  }
   const replies = await Promise.all(
     pool
       .map((entry) => ({ entry, mine: requests.filter((r) => entry.shardSet.has(r.globalIdx)) }))
       .filter((x) => x.mine.length > 0)
-      .map((x) => sendWorkerReq(x.entry, { type: "KEY_TRACK_SHARD", requests: x.mine, final }))
+      .map((x) => sendWorkerReq(x.entry, { type: "KEY_TRACK_SHARD", requests: x.mine, final: false }))
   );
   return replies.flatMap((r) => r.keyTracks);
 }
@@ -292,76 +461,164 @@ async function runMatchFinal(feat, onProgress) {
   const n = tracksMeta.length;
   if (n === 0) return [];
   const notify = typeof onProgress === "function" ? onProgress : null;
+  const allIdxs = Array.from({ length: n }, (_, i) => i);
+  const preBatchSize = Math.max(8, Math.ceil(n / (pool.length * 2.5)));
 
-  // Stage 1 Pass 1a (all tracks across shard workers; child workers retain `feat` for later rounds)
+  // Core-first Stage 1a: broadcast feature once and evaluate core [0.92, 1.0, 1.08] first.
+  // If an unambiguous normal-tempo lock is found, wide-BPM scan is completely skipped (~0 ms cost!).
   if (notify) notify("全体照合中…", 20);
-  const s1aReplies = await Promise.all(
-    pool.map((entry) => sendWorkerReq(entry, { type: "FINAL_STAGE1A", feat }))
+  let activeAnchorRates = null;
+  let beginReplies = await Promise.all(
+    pool.map((entry) => sendWorkerReq(entry, { type: "FINAL_BEGIN", feat, activeRates: null }))
   );
+  let prescreened = beginReplies[0].prescreen === true;
+  let circular = beginReplies[0].circular === true;
+
+  let s1aReplies = await dispatchBatches(allIdxs, preBatchSize, (idxs) => ({
+    type: "FINAL_STAGE1A_BATCH",
+    idxs,
+  }));
+  let stateByIdx = new Array(n);
+  for (const r of s1aReplies) {
+    for (const s of r.states) stateByIdx[s.globalIdx] = s.state;
+  }
   let coarseLists = s1aReplies.map((r) => r.coarseItems);
-  let offsets = null;
-  // Full-block pass for the prescreen's top songs (see stage1PrescreenTopK in matcher.js)
-  const fullTargets = selectStage1FullTargets(coarseLists, n, s1aReplies.some((r) => r.prescreen), DEFAULT_CONFIG);
-  if (fullTargets.length > 0) {
-    const fullReplies = await Promise.all(
-      pool.map((entry) =>
-        sendWorkerReq(entry, {
-          type: "FINAL_STAGE1A_FULL",
-          targetGlobalIdxs: fullTargets.filter((idx) => entry.shardSet.has(idx)),
-        })
-      )
+
+  if (shouldTriggerWideFromCore(coarseLists, n, DEFAULT_CONFIG)) {
+    if (notify) notify("広域テンポ帯を探索中…", 28);
+    const wideBeginReplies = await Promise.all(
+      pool.map((entry) => sendWorkerReq(entry, { type: "FINAL_WIDE_BEGIN", feat: null }))
     );
+    const wideRates = wideBeginReplies[0].wideRates;
+    const wideReplies = await dispatchBatches(allIdxs, preBatchSize, (idxs) => ({
+      type: "FINAL_WIDE_BATCH",
+      idxs,
+    }));
+    const picked = selectFinalAnchorRatesFromWide(
+      wideReplies.map((r) => r.results),
+      n,
+      wideRates,
+      DEFAULT_CONFIG
+    );
+    const core = DEFAULT_CONFIG.anchorRates && DEFAULT_CONFIG.anchorRates.length >= 3
+      ? DEFAULT_CONFIG.anchorRates
+      : [0.92, 1.0, 1.08];
+    const sameAsCore =
+      picked.length === core.length && picked.every((r, i) => Math.abs(r - core[i]) < 1e-4);
+    if (!sameAsCore) {
+      activeAnchorRates = picked;
+      beginReplies = await Promise.all(
+        pool.map((entry) =>
+          sendWorkerReq(entry, { type: "FINAL_BEGIN", feat: null, activeRates: activeAnchorRates })
+        )
+      );
+      prescreened = beginReplies[0].prescreen === true;
+      circular = beginReplies[0].circular === true;
+      s1aReplies = await dispatchBatches(allIdxs, preBatchSize, (idxs) => ({
+        type: "FINAL_STAGE1A_BATCH",
+        idxs,
+      }));
+      stateByIdx = new Array(n);
+      for (const r of s1aReplies) {
+        for (const s of r.states) stateByIdx[s.globalIdx] = s.state;
+      }
+      coarseLists = s1aReplies.map((r) => r.coarseItems);
+    }
+  }
+
+  let offsets = null;
+
+  // Stage 1a Full pass for the prescreen's top candidates (dynamic batches of 3)
+  const fullTargets = selectStage1FullTargets(coarseLists, n, prescreened, DEFAULT_CONFIG);
+  if (fullTargets.length > 0) {
+    const fullEntries = fullTargets.map((gIdx) => ({ globalIdx: gIdx, state: stateByIdx[gIdx] }));
+    const fullReplies = await dispatchBatches(fullEntries, 3, (entries) => ({
+      type: "FINAL_STAGE1A_FULL_BATCH",
+      entries,
+    }));
+    for (const r of fullReplies) {
+      for (const s of r.states) stateByIdx[s.globalIdx] = s.state;
+    }
     const merged = mergeStage1aFull(coarseLists, fullReplies.map((r) => r.fullItems));
     coarseLists = merged.coarseItemLists;
     offsets = { offJ: merged.offJ, offM: merged.offM };
   }
-  const refineTargets = selectStage1RefineTargets(coarseLists, n, DEFAULT_CONFIG);
+  const refineTargets = selectStage1RefineTargets(coarseLists, n, DEFAULT_CONFIG, activeAnchorRates);
 
-  // Stage 1 Pass 1b (top-24 neighbor-rate refinement & state finalization across shard workers)
+  // Stage 1 Pass 1b (top-K neighbor-rate refinement in dynamic batches of 2; unrefined tracks
+  // are finalized directly on the coordinator when modulation is enabled, zero worker RPC!)
   if (notify) notify("上位候補のテンポ微調整中…", 42);
-  const s1bReplies = await Promise.all(
-    pool.map((entry) => {
-      const localTargets = refineTargets.filter((idx) => entry.shardSet.has(idx));
-      return sendWorkerReq(entry, { type: "FINAL_STAGE1B", targetGlobalIdxs: localTargets, offsets });
-    })
-  );
+  const refineSet = new Set(refineTargets);
+  const stage1ItemLists = [];
+  if (refineTargets.length > 0) {
+    const refEntries = refineTargets.map((gIdx) => ({ globalIdx: gIdx, state: stateByIdx[gIdx] }));
+    const refReplies = await dispatchBatches(refEntries, 2, (entries) => ({
+      type: "FINAL_STAGE1B_BATCH",
+      entries,
+      refineIdxs: entries.map((e) => e.globalIdx),
+      offsets,
+    }));
+    for (const r of refReplies) stage1ItemLists.push(r.items);
+  }
+  const unrefItems = [];
+  for (let i = 0; i < n; i++) {
+    if (refineSet.has(i)) continue;
+    unrefItems.push(
+      finalizeUnrefinedStateItem(i, stateByIdx[i], circular, prescreened, offsets, penJointGlobal, penMcGlobal)
+    );
+  }
+  if (unrefItems.length > 0) stage1ItemLists.push(unrefItems);
 
-  // Stage 1b multi-window cross-check (only when clip is long enough)
+  const detailsByIdx = new Array(n);
+  for (const list of stage1ItemLists) {
+    for (const it of list) detailsByIdx[it.globalIdx] = it.details;
+  }
+
+  // Stage 1b multi-window cross-check (LPT-ordered: heavier full-res Top-K batches first, then pooled)
   const useMultiWin = shouldUseMultiWindow(feat, DEFAULT_CONFIG);
   let winResults = null;
   if (useMultiWin) {
     if (notify) notify("区間別クロスチェック中…", 58);
-    const winReplies = await Promise.all(
-      pool.map((entry) => sendWorkerReq(entry, { type: "FINAL_WINDOWS" }))
-    );
+    const fullWinEntries = [];
+    const bgWinEntries = [];
+    for (let i = 0; i < n; i++) {
+      const ent = { globalIdx: i, details: detailsByIdx[i] };
+      if (detailsByIdx[i].full !== false) fullWinEntries.push(ent);
+      else bgWinEntries.push(ent);
+    }
+    const winBatches = [];
+    for (let i = 0; i < fullWinEntries.length; i += 4) winBatches.push(fullWinEntries.slice(i, i + 4));
+    for (let i = 0; i < bgWinEntries.length; i += 16) winBatches.push(bgWinEntries.slice(i, i + 16));
+    const winReplies = await dispatchBatches(winBatches, 1, (b) => ({
+      type: "FINAL_WINDOWS_BATCH",
+      entries: b[0],
+    }));
     winResults = winReplies.map((r) => r.winRes);
   }
 
   const stage1Merged = mergeStage1AndSelectShortlist(
     tracksMeta,
-    s1bReplies.map((r) => r.items),
+    stage1ItemLists,
     winResults,
     useMultiWin,
     DEFAULT_CONFIG
   );
 
-  // Stage 2 sparse multi-shift + de-modulated DTW on top-K shortlist
+  // Stage 2 sparse multi-shift + de-modulated DTW (1-by-1 dynamic work-stealing: zero collisions!)
   let dtwItemLists = [];
   if (
     stage1Merged.shortlist.length > 0 &&
     (DEFAULT_CONFIG.fuseWDtw > 0 || DEFAULT_CONFIG.fuseWDtwContrast > 0)
   ) {
     if (notify) notify("上位候補を詳細DTW検証中…", 82);
-    const dtwPromises = [];
-    for (const entry of pool) {
-      const localShortlist = stage1Merged.shortlist.filter((idx) => entry.shardSet.has(idx));
-      if (localShortlist.length > 0) {
-        dtwPromises.push(
-          sendWorkerReq(entry, { type: "FINAL_STAGE2_DTW", shortlistGlobalIdxs: localShortlist })
-        );
-      }
-    }
-    const dtwReplies = await Promise.all(dtwPromises);
+    const dtwEntries = stage1Merged.shortlist.map((gIdx) => ({
+      globalIdx: gIdx,
+      details: detailsByIdx[gIdx],
+    }));
+    const dtwReplies = await dispatchBatches(dtwEntries, 1, (entries) => ({
+      type: "FINAL_DTW_BATCH",
+      entries,
+    }));
     dtwItemLists = dtwReplies.map((r) => r.items);
   }
 
@@ -385,13 +642,10 @@ self.onmessage = async (event) => {
       const buf = await resp.arrayBuffer();
 
       const { header } = parseFingerprintsHeader(buf);
-      tracksMeta = header.tracks.map((m) => ({
-        name: m.name,
-        filename: m.filename,
-        frames: m.frames,
-        arpOverlap: typeof m.arpOverlap === "number" ? m.arpOverlap : 0.0,
-      }));
+      tracksMeta = buildCanonicalTracksMeta(header);
       const { penJoint, penMc } = computeHubnessPenalties(tracksMeta, DEFAULT_CONFIG);
+      penJointGlobal = penJoint;
+      penMcGlobal = penMc;
 
       pool = await initShardPool(buf, tracksMeta, penJoint, penMc);
       if (!pool) {
@@ -423,7 +677,9 @@ self.onmessage = async (event) => {
     extractor = new StreamingAudioExtractor(inputSr, rollingMaxSec);
     liveSmoother.reset();
     liveTempo.reset();
+    liveCompletedWins.clear();
     isBusy = false;
+    clearAllSessionCaches().catch(() => {});
     return;
   }
 
@@ -486,11 +742,18 @@ self.onmessage = async (event) => {
         const dspMs = Math.round(performance.now() - t0);
 
         const t1 = performance.now();
-        const ranked = await runMatchPartial(feat, totalDurationSec);
+        const ranked = await runMatchPartial(feat, totalDurationSec, curExt);
+        let smoothed = liveSmoother.update(ranked, totalDurationSec);
+        if (pool && liveWantsKeyTracks(feat.frames, DEFAULT_CONFIG)) {
+          const reqs = keyTrackRequests(smoothed, DEFAULT_CONFIG, true);
+          if (reqs.length > 0) {
+            smoothed = attachKeyTracks(smoothed, await runKeyTracks(reqs, false), DEFAULT_CONFIG);
+          }
+        }
         const matchMs = Math.round(performance.now() - t1);
 
         if (myGen === sessionGen && !finalRequested) {
-          const smoothed = liveSmoother.update(ranked, totalDurationSec);
+          const top5 = smoothed.slice(0, 5);
           self.postMessage({
             type: "PARTIAL_RESULT",
             silent: false,
@@ -501,7 +764,8 @@ self.onmessage = async (event) => {
             targetSr: TARGET_SR,
             dspMs,
             matchMs,
-            top5: smoothed.slice(0, 5),
+            bpm: top5[0] && typeof top5[0].bpm === "number" ? top5[0].bpm : null,
+            top5,
           });
         }
       } catch (err) {
@@ -588,6 +852,7 @@ self.onmessage = async (event) => {
       const ranked = await runMatchFinal(feat, onProgress);
       const matchMs = Math.round(performance.now() - t1);
 
+      const top5 = ranked.slice(0, 5);
       self.postMessage({
         type: "FINAL_RESULT",
         silent: false,
@@ -597,7 +862,8 @@ self.onmessage = async (event) => {
         targetSr: TARGET_SR,
         dspMs,
         matchMs,
-        top5: ranked.slice(0, 5),
+        bpm: top5[0] && typeof top5[0].bpm === "number" ? top5[0].bpm : null,
+        top5,
       });
     } catch (err) {
       self.postMessage({

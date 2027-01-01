@@ -20,14 +20,17 @@ import {
 } from "../extension/dsp.js";
 import {
   DEFAULT_CONFIG,
+  REF_BPM,
   applyPiecewiseShift,
   attachKeyTracks,
+  buildCanonicalTracksMeta,
   clearSessionCaches,
   combineLiveSubWindows,
   compressShiftPath,
   computeHubnessPenalties,
   createLiveSmoother,
   createLiveTempo,
+  createWideTempoCtx,
   evalKeyTrackShard,
   evalLiveDtwShardWindows,
   evalLiveShardWindows,
@@ -40,7 +43,9 @@ import {
   evalStage1aShard,
   evalStage1bRefineShard,
   evalStage2DtwShard,
+  evalWideTempoBatch,
   evalWindowShard,
+  finalWarmUpSteps,
   matchFinal,
   matchPartial,
   matchPartialLive,
@@ -51,8 +56,10 @@ import {
   mergeStage1aFull,
   parseFingerprints,
   parseFingerprintsHeader,
+  selectFinalAnchorRatesFromWide,
   selectLiveDtwShortlist,
   selectStage1FullTargets,
+  shouldTriggerWideFromCore,
   selectStage1RefineTargets,
   shouldUseMultiWindow,
   subseqDtwScore,
@@ -255,16 +262,22 @@ log(`PASS: matchPartial & matchFinal recovered ${target.name} (+${shift} semiton
   log(`PASS: session tempo follows 6% faster audio (template rate ${tempo.rate}, top-1 ${ranked[0].name}, adaptive edge probe OK)`);
 }
 
-// 4d. Live sub-window layout: short windows and the unlooped whole-session window stay whole
+// 4d. Live sub-window layout: short windows stay whole; longer windows (20 s .. 120 s) use anchored 10 s sub-windows
 {
   const fps = 21.533203125;
   assert(liveSubWindowRanges(Math.round(10 * fps)) === null, "10 s window should be matched whole");
-  assert(liveSubWindowRanges(Math.round(60 * fps)) === null, "60 s window should be matched whole (unlooped)");
+  const f60 = Math.round(60 * fps);
+  const r60 = liveSubWindowRanges(f60);
+  assert(r60 && r60.length >= 10 && r60[0][1] === f60 && r60[r60.length - 1][0] === 0, `60 s anchored sub-windows ${JSON.stringify(r60)}`);
   const f20 = Math.round(20 * fps);
   const r20 = liveSubWindowRanges(f20);
   assert(r20 && r20.length === 3 && r20[0][1] === f20 && r20[r20.length - 1][0] === 0, `20 s sub-windows ${JSON.stringify(r20)}`);
   for (const [a, b] of r20) assert(b - a === Math.round(10 * fps), "sub-window length must be 10 s");
-  log(`PASS: live sub-window layout (20 s -> ${r20.length} x 10 s, newest first)`);
+  // Older sub-windows stay anchored to global hop multiples even when startFrame === 0
+  const r21 = liveSubWindowRanges(f20 + 22, DEFAULT_CONFIG, 0);
+  const r22 = liveSubWindowRanges(f20 + 44, DEFAULT_CONFIG, 0);
+  assert(r21[1][0] === r22[1][0] && r21[1][1] === r22[1][1], `anchored older sub-window shifted: ${JSON.stringify(r21[1])} vs ${JSON.stringify(r22[1])}`);
+  log(`PASS: live sub-window layout (20 s -> ${r20.length} x 10 s, 60 s -> ${r60.length} x 10 s, anchored at startFrame=0)`);
 }
 
 // 5. Harsh 3-modulation 6-second recovery (0 -> +2 -> +4 -> -5 across 4 quarters)
@@ -338,10 +351,14 @@ const medFrames = lensSorted[Math.floor(lensSorted.length / 2)];
 const longTracks = db.tracks.map((t, i) => (i === redIdx ? { ...t, frames: 2 * medFrames } : t));
 const { penMc: penLong } = computeHubnessPenalties(longTracks, DEFAULT_CONFIG);
 assert(penLong[redIdx] - penMc[redIdx] >= 0.015, `expected a 2x-long template to get a length penalty >= 0.015, got ${penLong[redIdx] - penMc[redIdx]}`);
+// Extreme arpeggio overlap (e.g. 0.70 on large catalogs) must saturate smoothly instead of blowing up
+const extremeTracks = db.tracks.map((t, i) => (i === redIdx ? { ...t, arpOverlap: 0.70 } : t));
+const { penMc: penExt } = computeHubnessPenalties(extremeTracks, DEFAULT_CONFIG);
+assert(penExt[redIdx] > 0.06 && penExt[redIdx] <= (DEFAULT_CONFIG.hubnessArpCap ?? 0.08) + 0.01, `expected saturated hubness cap, got ${penExt[redIdx]}`);
 for (let i = 0; i < db.tracks.length; i++) {
   assert(penJoint[i] >= 0 && penMc[i] >= 0, "hubness penalty must be non-negative");
 }
-log(`PASS: one-sided hubness calibration (HINA penMc=${penMc[hinaIdx].toFixed(3)}, RED=${penMc[redIdx].toFixed(3)}, 2x-long RED=${penLong[redIdx].toFixed(3)})`);
+log(`PASS: one-sided saturating hubness calibration (HINA penMc=${penMc[hinaIdx].toFixed(3)}, RED=${penMc[redIdx].toFixed(3)}, extreme=${penExt[redIdx].toFixed(3)}, 2x-long RED=${penLong[redIdx].toFixed(3)})`);
 
 // 7. StreamingAudioExtractor parity with batch extractAudioFeaturesJS + non-destructive snapshots + rolling cap
 for (const sr of [48000, 44100]) {
@@ -385,7 +402,32 @@ for (const sr of [48000, 44100]) {
   const capped = ext.extractFeatures(0);
   assert(capped.durationSec <= 6.05 && capped.frames >= 125 && capped.frames <= 135, `rolling cap failed: dur=${capped.durationSec} frames=${capped.frames}`);
 }
-log("PASS: StreamingAudioExtractor exact batch parity, non-destructive partial snapshot & rolling cap");
+// 7b. 4-phase adaptive tuning detects a -0.50 semitone detuned signal identically in batch & streaming
+{
+  const sr = 48000;
+  const dur = 3.0;
+  const n = Math.round(sr * dur);
+  const detune = Math.pow(2, -0.5 / 12);
+  const pcm = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = i / sr;
+    pcm[i] = 0.45 * Math.sin(2 * Math.PI * 440.0 * detune * t) + 0.35 * Math.sin(2 * Math.PI * 659.255 * detune * t);
+  }
+  const batch = extractAudioFeaturesJS(pcm, sr);
+  const ext = new StreamingAudioExtractor(sr, 120);
+  for (let off = 0; off < n; off += 4096) ext.pushChunk(pcm.subarray(off, Math.min(n, off + 4096)));
+  const streamed = ext.extractFeatures(0);
+  assert(batch.tuningShift === 0.5 && streamed.tuningShift === 0.5, `expected half-semitone phase 0.5, got batch=${batch.tuningShift} stream=${streamed.tuningShift}`);
+  let maxDiff = 0.0;
+  for (const key of ["allCorr", "melodyCorr", "melodyContrast", "dtwChroma"]) {
+    for (let i = 0; i < batch[key].length; i++) {
+      const d = Math.abs(batch[key][i] - streamed[key][i]);
+      if (d > maxDiff) maxDiff = d;
+    }
+  }
+  assert(maxDiff < 1e-5, `detuned streaming vs batch maxDiff=${maxDiff}`);
+}
+log("PASS: StreamingAudioExtractor exact batch parity (standard + detuned), non-destructive partial snapshot & rolling cap");
 
 // 8. Long-clip (30s) Overlap-Save 2D-FFT path recovery with mid-song modulation & cache cleanup
 {
@@ -484,12 +526,7 @@ log("PASS: StreamingAudioExtractor exact batch parity, non-destructive partial s
 
   // 9. 4-shard round-robin parallel API bit-exact parity with single-thread matchPartial & matchFinal
   const { header: shardHeader } = parseFingerprintsHeader(fpBuf);
-  const metaList = shardHeader.tracks.map((m) => ({
-    name: m.name,
-    filename: m.filename,
-    frames: m.frames,
-    arpOverlap: m.arpOverlap || 0,
-  }));
+  const metaList = buildCanonicalTracksMeta(shardHeader);
   const W = 4;
   const shardDbs = Array.from({ length: W }, (_, w) => {
     const idxs = [];
@@ -626,12 +663,7 @@ log("PASS: StreamingAudioExtractor exact batch parity, non-destructive partial s
 // 11. 4-shard live pipeline (unit cache + sub-window cache + Stage 1.5 Banded Circular DTW) bit-exact parity
 {
   const { header: shardHeader } = parseFingerprintsHeader(fpBuf);
-  const metaList = shardHeader.tracks.map((m) => ({
-    name: m.name,
-    filename: m.filename,
-    frames: m.frames,
-    arpOverlap: m.arpOverlap || 0,
-  }));
+  const metaList = buildCanonicalTracksMeta(shardHeader);
   const W = 4;
   const shardDbs = Array.from({ length: W }, (_, w) => {
     const idxs = [];
@@ -727,4 +759,194 @@ log("PASS: StreamingAudioExtractor exact batch parity, non-destructive partial s
   clearSessionCaches(db);
   for (const sdb of shardDbs) clearSessionCaches(sdb);
   log("PASS: 4-shard live pipeline (unit/window/DTW/key-track cache + Banded Circular DTW) bit-exact parity, 20 s key track [2,5]");
+}
+
+// 12. Wide-BPM tolerance (ultra-slow 66 BPM .. fast 220 BPM) + fine BPM estimation + short slow loop-seam
+{
+  const synthTempoClip = (tr, targetBpm, durSec, shiftSt = 0, startOffsetFrac = 0.0, noiseAmp = 0.08) => {
+    const speed = targetBpm / REF_BPM; // >1 faster, <1 slower
+    const F = tr.frames;
+    const nFrames = Math.round(durSec * POOLED_FPS);
+    const aAll = new Float32Array(12 * nFrames);
+    const aMel = new Float32Array(12 * nFrames);
+    const aCon = new Float32Array(12 * nFrames);
+    const aDtw = new Float32Array(12 * nFrames);
+    let seed = Math.round(targetBpm * 100) + 999;
+    const rand = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+    const r = ((shiftSt % 12) + 12) % 12;
+    const startPos = startOffsetFrac * F;
+    for (let t = 0; t < nFrames; t++) {
+      const pos = (startPos + t * speed) % F;
+      const i0 = Math.floor(pos);
+      const i1 = (i0 + 1) % F;
+      const fr = pos - i0;
+      for (let p = 0; p < 12; p++) {
+        const sp = (p - r + 12) % 12;
+        const dst = p * nFrames + t;
+        const s0 = sp * F + i0;
+        const s1 = sp * F + i1;
+        const n = rand() * noiseAmp;
+        aAll[dst] = tr.weighted[s0] * (1 - fr) + tr.weighted[s1] * fr + n;
+        aMel[dst] = tr.melody[s0] * (1 - fr) + tr.melody[s1] * fr + n;
+        aCon[dst] = tr.contrast[s0] * (1 - fr) + tr.contrast[s1] * fr + n * 0.5;
+        aDtw[dst] = tr.weighted[s0] * (1 - fr) + tr.weighted[s1] * fr + n;
+      }
+    }
+    return {
+      allCorr: normalizeFramewise(aAll, nFrames),
+      melodyCorr: normalizeFramewise(aMel, nFrames),
+      melodyContrast: normalizeFramewise(aCon, nFrames),
+      dtwChroma: normalizeFramewise(filterTopKChroma(aDtw, nFrames, 3), nFrames),
+      frames: nFrames,
+      durationSec: durSec,
+    };
+  };
+
+  // Test ultra-slow (66 BPM = 0.40x), half-time (82.5 BPM = 0.50x), slow (110 BPM), boundary (140 & 195 BPM),
+  // fast (220 BPM = 1.33x), plus short 14 s half-time clip straddling the loop seam.
+  const cases = [
+    { bpm: 66.0, dur: 38.0, shift: 3, off: 0.1, label: "66 BPM (0.40x)" },
+    { bpm: 82.5, dur: 30.0, shift: -2, off: 0.2, label: "82.5 BPM (0.50x)" },
+    { bpm: 110.0, dur: 24.0, shift: 5, off: 0.0, label: "110 BPM (0.67x)" },
+    { bpm: 140.0, dur: 20.0, shift: 2, off: 0.05, label: "140 BPM boundary (0.85x)" },
+    { bpm: 195.0, dur: 20.0, shift: -1, off: 0.1, label: "195 BPM boundary (1.18x)" },
+    { bpm: 220.0, dur: 18.0, shift: -4, off: 0.15, label: "220 BPM (1.33x)" },
+    { bpm: 82.5, dur: 14.0, shift: 1, off: 0.65, label: "82.5 BPM short seam (14s)" },
+  ];
+  for (const c of cases) {
+    const feat = synthTempoClip(target, c.bpm, c.dur, c.shift, c.off);
+    const res = matchFinal(feat, db);
+    clearSessionCaches(db);
+    assert(
+      res[0].name === target.name && res[0].shift === c.shift,
+      `wide Final ${c.label} failed: got ${JSON.stringify(res[0])}`
+    );
+    assert(
+      typeof res[0].bpm === "number" && Math.abs(res[0].bpm - c.bpm) <= 1.5,
+      `wide Final ${c.label} BPM mismatch: expected ~${c.bpm}, got ${res[0].bpm}`
+    );
+  }
+  // Core-first gate check: clean 165 BPM skips wide scan; 140 BPM boundary triggers wide scan.
+  {
+    const f165 = synthTempoClip(target, 165.0, 20.0, 0, 0.0, 0.05);
+    const s165 = evalStage1aShard(f165, db.tracks, penJoint, penMc, DEFAULT_CONFIG, null);
+    assert(
+      shouldTriggerWideFromCore([s165.coarseItems], db.tracks.length, DEFAULT_CONFIG) === false,
+      "clean 165 BPM clip should skip wide scan (Core-First 0 ms overhead)"
+    );
+    const f140 = synthTempoClip(target, 140.0, 20.0, 0, 0.0, 0.05);
+    const s140 = evalStage1aShard(f140, db.tracks, penJoint, penMc, DEFAULT_CONFIG, null);
+    assert(
+      shouldTriggerWideFromCore([s140.coarseItems], db.tracks.length, DEFAULT_CONFIG) === true,
+      "140 BPM boundary clip must trigger wide scan"
+    );
+    clearSessionCaches(db);
+  }
+  log("PASS: wide-BPM Final recovery & fine BPM estimation (66 / 82.5 / 110 / 140 / 195 / 220 BPM + short seam + Core-First gate)");
+
+  // 13. Live wide-BPM discovery & real-time BPM tracking (82.5 BPM ultra-slow & 220 BPM fast)
+  for (const liveBpm of [82.5, 220.0]) {
+    const liveFeat = synthTempoClip(target, liveBpm, 10.0, 2, 0.25, 0.05);
+    const tempo = createLiveTempo(DEFAULT_CONFIG);
+    let ranked = null;
+    for (let k = 1; k <= 4; k++) {
+      ranked = matchPartialLive(liveFeat, db, DEFAULT_CONFIG, tempo, k * 2.5);
+    }
+    clearSessionCaches(db);
+    assert(
+      ranked[0].name === target.name && ranked[0].shift === 2,
+      `live wide BPM ${liveBpm} failed: got ${JSON.stringify(ranked[0])} (tempo.rate=${tempo.rate})`
+    );
+    assert(
+      typeof ranked[0].bpm === "number" && Math.abs(ranked[0].bpm - liveBpm) <= 2.5,
+      `live wide BPM ${liveBpm} estimate out of range: got ${ranked[0].bpm}`
+    );
+  }
+  log("PASS: Live wide-BPM discovery & tracking (82.5 BPM & 220 BPM jumped and locked within +-2.5 BPM)");
+
+  // 14. 4-shard wide-BPM Final bit-exact parity at 82.5 BPM
+  {
+    const slowFeat = synthTempoClip(target, 82.5, 30.0, -3, 0.1);
+    const single = matchFinal(slowFeat, db);
+    clearSessionCaches(db);
+
+    const { header: shHdr } = parseFingerprintsHeader(fpBuf);
+    const metaList = buildCanonicalTracksMeta(shHdr);
+    const W = 4;
+    const shardDbs = Array.from({ length: W }, (_, w) => {
+      const idxs = [];
+      for (let i = 0; i < metaList.length; i++) if (i % W === w) idxs.push(i);
+      return parseFingerprints(fpBuf, idxs);
+    });
+    const wideCtx = createWideTempoCtx(slowFeat, DEFAULT_CONFIG);
+    const wideLists = shardDbs.map((sdb) => evalWideTempoBatch(sdb.tracks, wideCtx, penJoint, penMc, DEFAULT_CONFIG));
+    const activeRates = selectFinalAnchorRatesFromWide(wideLists, metaList.length, wideCtx.wideRates, DEFAULT_CONFIG);
+    assert(activeRates.some((r) => Math.abs(r - 2.0) < 0.05), `expected wide anchor ~2.0, got ${JSON.stringify(activeRates)}`);
+
+    const s1a = shardDbs.map((sdb) => evalStage1aShard(slowFeat, sdb.tracks, penJoint, penMc, DEFAULT_CONFIG, activeRates));
+    let coarseLists = s1a.map((x) => x.coarseItems);
+    let offsets = null;
+    const fullTargets = selectStage1FullTargets(coarseLists, metaList.length, s1a.some((x) => x.prescreen), DEFAULT_CONFIG);
+    if (fullTargets.length > 0) {
+      const fullItems = shardDbs.map((sdb, w) =>
+        evalStage1aFullShard(slowFeat, sdb.tracks, s1a[w], fullTargets.filter((idx) => idx % W === w), penJoint, penMc, DEFAULT_CONFIG)
+      );
+      const merged = mergeStage1aFull(coarseLists, fullItems);
+      coarseLists = merged.coarseItemLists;
+      offsets = { offJ: merged.offJ, offM: merged.offM };
+    }
+    const refineTargets = selectStage1RefineTargets(coarseLists, metaList.length, DEFAULT_CONFIG, activeRates);
+    const s1b = shardDbs.map((sdb, w) =>
+      evalStage1bRefineShard(slowFeat, sdb.tracks, s1a[w], refineTargets.filter((idx) => idx % W === w), penJoint, penMc, DEFAULT_CONFIG, offsets)
+    );
+    const useWin = shouldUseMultiWindow(slowFeat, DEFAULT_CONFIG);
+    const winRes = useWin
+      ? shardDbs.map((sdb, w) => evalWindowShard(slowFeat, sdb.tracks, s1b[w].detailsByIdx, penJoint, penMc, DEFAULT_CONFIG))
+      : null;
+    const mergedS1 = mergeStage1AndSelectShortlist(metaList, s1b.map((x) => x.items), winRes, useWin, DEFAULT_CONFIG);
+    const dtwRes = shardDbs.map((sdb, w) =>
+      evalStage2DtwShard(slowFeat, sdb.tracks, s1b[w].detailsByIdx, mergedS1.shortlist.filter((idx) => idx % W === w), DEFAULT_CONFIG)
+    );
+    const shardRanked = mergeFinalShards(metaList, mergedS1, dtwRes, useWin, DEFAULT_CONFIG);
+    const ktReqs = keyTrackRequests(shardRanked, DEFAULT_CONFIG);
+    const shardFinal = attachKeyTracks(
+      shardRanked,
+      shardDbs.flatMap((sdb) => evalKeyTrackShard(slowFeat, sdb.tracks, ktReqs, DEFAULT_CONFIG)),
+      DEFAULT_CONFIG
+    );
+    for (let i = 0; i < single.length; i++) {
+      assert(
+        single[i].name === shardFinal[i].name &&
+          single[i].shift === shardFinal[i].shift &&
+          single[i].bpm === shardFinal[i].bpm &&
+          Math.abs(single[i].score - shardFinal[i].score) < 1e-12,
+        `4-shard wide-BPM final parity mismatch at rank ${i}: ${JSON.stringify(single[i])} vs ${JSON.stringify(shardFinal[i])}`
+      );
+    }
+    for (const sdb of shardDbs) clearSessionCaches(sdb);
+    log(`PASS: 4-shard wide-BPM Final bit-exact parity at 82.5 BPM (est=${single[0].bpm} BPM, all ${single.length} tracks identical)`);
+  }
+
+  // 15. Canonical 165 BPM normalization of non-165 templates (e.g. MELANCHOLIC 140 BPM -> 165 BPM) & warm-up steps
+  const mel = db.tracks.find((t) => t.name === "MELANCHOLIC ZONE");
+  if (mel) {
+    assert(mel.origBpm === 140 && mel.baseBpm === REF_BPM && Math.abs(mel.frames - 250) <= 2,
+      `expected MELANCHOLIC normalized 140->165 BPM (~250f), got origBpm=${mel.origBpm} frames=${mel.frames}`);
+    const feat165 = synthTempoClip(mel, 165.0, 16.0, 0, 0.0, 0.05);
+    const res165 = matchFinal(feat165, db);
+    clearSessionCaches(db);
+    assert(res165[0].name === "MELANCHOLIC ZONE" && Math.abs(res165[0].bpm - 165.0) <= 1.5,
+      `MELANCHOLIC 165 BPM failed: ${JSON.stringify(res165[0])}`);
+    log(`PASS: non-165 template canonicalization (MELANCHOLIC 140->165 BPM, frames=${mel.frames}, est=${res165[0].bpm} BPM)`);
+  }
+  {
+    const steps = finalWarmUpSteps(db.tracks.slice(0, 6), penJoint, penMc, DEFAULT_CONFIG);
+    assert(steps.length >= 6, `expected >=6 warm-up steps, got ${steps.length}`);
+    for (const step of steps) step();
+    clearSessionCaches(db);
+    log(`PASS: finalWarmUpSteps (${steps.length} steps) executed cleanly`);
+  }
 }

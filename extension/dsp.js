@@ -175,12 +175,15 @@ export function getPfaPlan(n) {
     }
   }
 
-  const bufRe = new Float64Array(n);
-  const bufIm = new Float64Array(n);
-  const subRe = Array.from({ length: M }, (_, m) => bufRe.subarray(m * P, (m + 1) * P));
-  const subIm = Array.from({ length: M }, (_, m) => bufIm.subarray(m * P, (m + 1) * P));
+  // Pad sub-array stride for P >= 128 (e.g. N=768 -> P=256) to break L1 cache-set aliasing
+  // when M-point butterflies read buf[0*stride+k], buf[1*stride+k], ..., buf[(M-1)*stride+k].
+  const stride = P >= 128 ? P + 8 : P;
+  const bufRe = new Float64Array(M * stride);
+  const bufIm = new Float64Array(M * stride);
+  const subRe = Array.from({ length: M }, (_, m) => bufRe.subarray(m * stride, m * stride + P));
+  const subIm = Array.from({ length: M }, (_, m) => bufIm.subarray(m * stride, m * stride + P));
 
-  plan = { M, P, N: n, pTw, inBitRevMap, hermIdx, hermSign, outMap, bufRe, bufIm, subRe, subIm };
+  plan = { M, P, N: n, stride, pTw, inBitRevMap, hermIdx, hermSign, outMap, bufRe, bufIm, subRe, subIm };
   pfaPlanCache.set(n, plan);
   return plan;
 }
@@ -445,7 +448,7 @@ export function fftRadix2NoBitRev(re, im, inverse = false, skipInverseScale = fa
  * in bit-reversed order) and scatter results into `re, im`.
  */
 export function fftPfaFromPreGathered(re, im, plan, inverse = false, skipInverseScale = false) {
-  const { M, P, N, pTw, outMap, bufRe, bufIm, subRe, subIm } = plan;
+  const { M, P, N, stride, pTw, outMap, bufRe, bufIm, subRe, subIm } = plan;
 
   for (let m = 0; m < M; m++) {
     fftRadix2NoBitRev(subRe[m], subIm[m], inverse, true, pTw);
@@ -454,8 +457,8 @@ export function fftPfaFromPreGathered(re, im, plan, inverse = false, skipInverse
   const sgn = inverse ? 1.0 : -1.0;
   if (M === 3) {
     const sq = sgn * PFA_SQRT3_2;
-    const p1 = P;
-    const p2 = P * 2;
+    const p1 = stride;
+    const p2 = stride * 2;
     for (let k2 = 0; k2 < P; k2++) {
       const x0r = bufRe[k2], x0i = bufIm[k2];
       const x1r = bufRe[p1 + k2], x1i = bufIm[p1 + k2];
@@ -474,7 +477,7 @@ export function fftPfaFromPreGathered(re, im, plan, inverse = false, skipInverse
   } else if (M === 5) {
     const s1 = sgn * PFA_S5_1;
     const s2 = sgn * PFA_S5_2;
-    const p1 = P, p2 = P * 2, p3 = P * 3, p4 = P * 4;
+    const p1 = stride, p2 = stride * 2, p3 = stride * 3, p4 = stride * 4;
     for (let k2 = 0; k2 < P; k2++) {
       const x0r = bufRe[k2], x0i = bufIm[k2];
       const x1r = bufRe[p1 + k2], x1i = bufIm[p1 + k2];
@@ -513,7 +516,7 @@ export function fftPfaFromPreGathered(re, im, plan, inverse = false, skipInverse
     const s1 = sgn * PFA_S9_1;
     const s2 = sgn * PFA_S9_2;
     const s4 = sgn * PFA_S9_4;
-    const p1 = P, p2 = P * 2, p3 = P * 3, p4 = P * 4, p5 = P * 5, p6 = P * 6, p7 = P * 7, p8 = P * 8;
+    const p1 = stride, p2 = stride * 2, p3 = stride * 3, p4 = stride * 4, p5 = stride * 5, p6 = stride * 6, p7 = stride * 7, p8 = stride * 8;
     for (let k2 = 0; k2 < P; k2++) {
       let a0r = bufRe[k2], a0i = bufIm[k2];
       let a1r = bufRe[p3 + k2], a1i = bufIm[p3 + k2];
@@ -587,11 +590,23 @@ export function fftSmooth(re, im, inverse = false, skipInverseScale = false) {
     fftRadix2(re, im, inverse, skipInverseScale);
     return;
   }
-  const { inBitRevMap, bufRe, bufIm } = plan;
-  for (let i = 0; i < n; i++) {
-    const idx = inBitRevMap[i];
-    bufRe[i] = re[idx];
-    bufIm[i] = im[idx];
+  const { M, P, stride, inBitRevMap, bufRe, bufIm } = plan;
+  if (stride === P) {
+    for (let i = 0; i < n; i++) {
+      const idx = inBitRevMap[i];
+      bufRe[i] = re[idx];
+      bufIm[i] = im[idx];
+    }
+  } else {
+    for (let m = 0; m < M; m++) {
+      const srcBase = m * P;
+      const dstBase = m * stride;
+      for (let p = 0; p < P; p++) {
+        const idx = inBitRevMap[srcBase + p];
+        bufRe[dstBase + p] = re[idx];
+        bufIm[dstBase + p] = im[idx];
+      }
+    }
   }
   fftPfaFromPreGathered(re, im, plan, inverse, skipInverseScale);
 }
@@ -796,18 +811,27 @@ export function resampleToTarget(input, inputSr, targetSr = TARGET_SR) {
 }
 
 // --- Precomputed Hann window, STFT work buffers, and semitone-spaced CQT-like filterbanks ---
+// Quarter-tone tuning bank phases covering [-0.5, +0.5] semitones with <= 12.5 cents max error.
+// Phase 0 (0.0 st = A=440 Hz) is preferred unless another phase improves mean melody chroma
+// sharpness sum(c^2)/sum(c)^2 by >= 6.5% (leaving normal A=440 clips bit-identical even in short
+// 10 s live windows, while cleanly catching truly detuned recordings >= ~35-50 cents off).
+const TUNING_SHIFTS = [0.0, 0.25, 0.5, -0.25];
+const TUNING_SHARP_GATE = 1.065;
+const TUNING_LIVE_KEEP = 1.04;
+const TUNING_LIVE_HYST = 1.015;
 let cachedStftAssets = null;
 
-function buildChromaFilterbank(minMidi, maxMidi, sr, nFft, applyPreemphasis) {
+function buildChromaFilterbank(minMidi, maxMidi, sr, nFft, applyPreemphasis, tuningShift = 0.0) {
   const numBins = N_BINS;
   const accum = Array.from({ length: 12 }, () => new Float64Array(numBins));
   const binHz = sr / nFft;
 
   for (let midi = minMidi; midi <= maxMidi; midi++) {
     const pc = ((midi % 12) + 12) % 12;
-    const fCenter = 440.0 * Math.pow(2.0, (midi - 69) / 12.0);
-    const fLow = 440.0 * Math.pow(2.0, (midi - 69 - 0.5) / 12.0);
-    const fHigh = 440.0 * Math.pow(2.0, (midi - 69 + 0.5) / 12.0);
+    const mShift = midi + tuningShift;
+    const fCenter = 440.0 * Math.pow(2.0, (mShift - 69) / 12.0);
+    const fLow = 440.0 * Math.pow(2.0, (mShift - 69 - 0.5) / 12.0);
+    const fHigh = 440.0 * Math.pow(2.0, (mShift - 69 + 0.5) / 12.0);
     const bwHz = Math.max(fHigh - fLow, binHz * 1.1);
     const sigmaHz = bwHz * 0.42;
 
@@ -863,16 +887,16 @@ function getStftAssets() {
     hann[i] = 0.5 * (1.0 - Math.cos((2.0 * Math.PI * i) / N_FFT));
   }
 
-  // C2 (MIDI 36, 65.4 Hz) .. B6 (MIDI 95, 1975.5 Hz)
-  const bankAll = buildChromaFilterbank(36, 95, TARGET_SR, N_FFT, false);
-  // C4 (MIDI 60, 261.6 Hz) .. B6 (MIDI 95, 1975.5 Hz) with pre-emphasis: the lead melody register
-  // without the chord and bass partials below C4 (same band as the Python melody CQT)
-  const bankMel = buildChromaFilterbank(60, 95, TARGET_SR, N_FFT, true);
+  // 4 quarter-tone tuning phases: C2..B6 (full) and C4..B6 with pre-emphasis (melody register)
+  const banksAll = TUNING_SHIFTS.map((sh) => buildChromaFilterbank(36, 95, TARGET_SR, N_FFT, false, sh));
+  const banksMel = TUNING_SHIFTS.map((sh) => buildChromaFilterbank(60, 95, TARGET_SR, N_FFT, true, sh));
+  const bankAll = banksAll[0];
+  const bankMel = banksMel[0];
 
   const stftRe = new Float64Array(N_FFT);
   const stftIm = new Float64Array(N_FFT);
 
-  cachedStftAssets = { hann, bankAll, bankMel, stftRe, stftIm };
+  cachedStftAssets = { hann, bankAll, bankMel, banksAll, banksMel, stftRe, stftIm };
   return cachedStftAssets;
 }
 
@@ -1389,9 +1413,40 @@ function finalizeFeaturesFromRawChroma(rawAll, rawMel, rawCqt, nFrames, duration
  * @param {object} [opts]
  * @returns {{ allCorr: Float32Array, melodyCorr: Float32Array, melodyContrast: Float32Array, dtwChroma: Float32Array, frames: number, durationSec: number }}
  */
+function selectTuningPhase(sharpSums, sharpCounts, prevQ = -1) {
+  let bestQ = 0;
+  let bestMean = sharpCounts[0] > 0 ? sharpSums[0] / sharpCounts[0] : 0.0;
+  const mean0 = bestMean;
+  const means = [mean0, 0.0, 0.0, 0.0];
+  for (let q = 1; q < 4; q++) {
+    const m = sharpCounts[q] > 0 ? sharpSums[q] / sharpCounts[q] : 0.0;
+    means[q] = m;
+    if (m > bestMean) {
+      bestMean = m;
+      bestQ = q;
+    }
+  }
+  if (bestQ !== 0 && bestMean < mean0 * TUNING_SHARP_GATE) {
+    // Schmitt trigger: stay on an already-locked detuned phase only while it still beats A=440
+    // by TUNING_LIVE_KEEP; otherwise immediately return to standard A=440 (phase 0).
+    if (prevQ > 0 && prevQ < 4 && means[prevQ] >= mean0 * TUNING_LIVE_KEEP) {
+      return prevQ;
+    }
+    return 0;
+  }
+  if (prevQ > 0 && prevQ < 4 && bestQ !== prevQ) {
+    const prevMean = means[prevQ];
+    if (prevMean >= mean0 * TUNING_LIVE_KEEP && means[bestQ] < prevMean * TUNING_LIVE_HYST) {
+      return prevQ;
+    }
+  }
+  return bestQ;
+}
+
 export function extractAudioFeaturesJS(pcmMono, inputSr, opts = {}) {
   const useHpss = opts.useHpss !== false;
   const contrastSec = opts.contrastSec ?? 0.75;
+  const adaptiveTuning = opts.adaptiveTuning !== false;
 
   const y = resampleToTarget(pcmMono, inputSr, TARGET_SR);
   const durationSec = y.length / TARGET_SR;
@@ -1399,14 +1454,48 @@ export function extractAudioFeaturesJS(pcmMono, inputSr, opts = {}) {
   const { mag, nFrames, nBins } = computeStftMagnitude(y);
   const hMag = useHpss ? hpssHarmonicMagnitude(mag, nFrames, nBins, HPSS_KERNEL_T, HPSS_KERNEL_F) : mag;
 
-  const { bankAll, bankMel } = getStftAssets();
+  const { banksAll, banksMel } = getStftAssets();
 
-  // Compute bankAll projection ONCE and derive CENS-compressed rawAll directly from rawCqt.
-  const rawCqt = projectChroma(hMag, nFrames, nBins, bankAll, false);
+  let bestQ = 0;
+  let rawMel;
+  if (adaptiveTuning) {
+    const mels = new Array(4);
+    const sharpSums = new Float64Array(4);
+    const sharpCounts = new Int32Array(4);
+    for (let q = 0; q < 4; q++) {
+      const m = projectChroma(hMag, nFrames, nBins, banksMel[q], false);
+      mels[q] = m;
+      let s = 0.0;
+      let cnt = 0;
+      for (let t = 0; t < nFrames; t++) {
+        let s1 = 0.0;
+        let s2 = 0.0;
+        for (let p = 0; p < 12; p++) {
+          const v = m[p * nFrames + t];
+          s1 += v;
+          s2 += v * v;
+        }
+        if (s1 > 1e-4) {
+          s += s2 / (s1 * s1);
+          cnt++;
+        }
+      }
+      sharpSums[q] = s;
+      sharpCounts[q] = cnt;
+    }
+    bestQ = selectTuningPhase(sharpSums, sharpCounts);
+    rawMel = mels[bestQ];
+  } else {
+    rawMel = projectChroma(hMag, nFrames, nBins, banksMel[0], false);
+  }
+
+  // Project bankAll ONCE for the selected tuning phase and derive CENS rawAll directly.
+  const rawCqt = projectChroma(hMag, nFrames, nBins, banksAll[bestQ], false);
   const rawAll = censCompressChroma(rawCqt, nFrames);
-  const rawMel = projectChroma(hMag, nFrames, nBins, bankMel, false);
 
-  return finalizeFeaturesFromRawChroma(rawAll, rawMel, rawCqt, nFrames, durationSec, contrastSec);
+  const feat = finalizeFeaturesFromRawChroma(rawAll, rawMel, rawCqt, nFrames, durationSec, contrastSec);
+  feat.tuningShift = TUNING_SHIFTS[bestQ];
+  return feat;
 }
 
 /**
@@ -1458,14 +1547,16 @@ export class StreamingAudioExtractor {
     this.stftTotalFrames = 0; // total STFT frames pushed into magRing
     this.hpssCommittedFrames = 0; // frames whose HPSS + chroma are permanently finalized
 
-    // Committed frame-major chroma ring buffer [frame * 12 + p] (only ~750 KB for 120s!)
+    // Committed frame-major chroma ring buffers for all 4 quarter-tone tuning phases
+    // (rawAll is derived on snapshot via sqrt(rawCqt/L1), keeping 120s RAM under ~4 MB).
     const maxStftFrames = Math.ceil((this.rollingMaxSec * TARGET_SR) / HOP_LENGTH) + 32;
     this.chromaCap = maxStftFrames;
-    this.rawCqtRing = new Float32Array(this.chromaCap * 12);
-    this.rawAllRing = new Float32Array(this.chromaCap * 12);
-    this.rawMelRing = new Float32Array(this.chromaCap * 12);
+    this.rawCqtRings = Array.from({ length: 4 }, () => new Float32Array(this.chromaCap * 12));
+    this.rawMelRings = Array.from({ length: 4 }, () => new Float32Array(this.chromaCap * 12));
+    this.sharpRings = Array.from({ length: 4 }, () => new Float32Array(this.chromaCap));
     this.chromaHead = 0;
     this.chromaCount = 0;
+    this._lastLiveTuningQ = -1;
 
     // Lightweight per-chunk energy log for O(chunks) RMS silence check over any trailing window
     this.rmsChunks = [];
@@ -1776,30 +1867,31 @@ export class StreamingAudioExtractor {
     }
   }
 
-  _projectSingleFrameToChroma(hMag, dstCqt, dstAll, dstMel, dstFrameOff) {
-    const { bankAll, bankMel } = getStftAssets();
-    let l1 = 0.0;
-    for (let p = 0; p < 12; p++) {
-      const { bins, weights } = bankAll[p];
-      let acc = 0.0;
-      for (let i = 0; i < bins.length; i++) acc += hMag[bins[i]] * weights[i];
-      dstCqt[dstFrameOff + p] = acc;
-      l1 += acc;
-    }
-    if (l1 > 1e-8) {
-      const invL1 = 1.0 / l1;
+  _projectSingleFrameAllPhases(hMag, cqtRings, melRings, sharpRings, frameIdx) {
+    const { banksAll, banksMel } = getStftAssets();
+    const dstOff = frameIdx * 12;
+    for (let q = 0; q < 4; q++) {
+      const bAll = banksAll[q];
+      const bMel = banksMel[q];
+      const dstCqt = cqtRings[q];
+      const dstMel = melRings[q];
       for (let p = 0; p < 12; p++) {
-        dstAll[dstFrameOff + p] = Math.sqrt(dstCqt[dstFrameOff + p] * invL1);
+        const { bins, weights } = bAll[p];
+        let acc = 0.0;
+        for (let i = 0; i < bins.length; i++) acc += hMag[bins[i]] * weights[i];
+        dstCqt[dstOff + p] = acc;
       }
-    } else {
-      for (let p = 0; p < 12; p++) dstAll[dstFrameOff + p] = 0.0;
-    }
-
-    for (let p = 0; p < 12; p++) {
-      const { bins, weights } = bankMel[p];
-      let acc = 0.0;
-      for (let i = 0; i < bins.length; i++) acc += hMag[bins[i]] * weights[i];
-      dstMel[dstFrameOff + p] = acc;
+      let s1 = 0.0;
+      let s2 = 0.0;
+      for (let p = 0; p < 12; p++) {
+        const { bins, weights } = bMel[p];
+        let acc = 0.0;
+        for (let i = 0; i < bins.length; i++) acc += hMag[bins[i]] * weights[i];
+        dstMel[dstOff + p] = acc;
+        s1 += acc;
+        s2 += acc * acc;
+      }
+      sharpRings[q][frameIdx] = s1 > 1e-4 ? s2 / (s1 * s1) : -1.0;
     }
   }
 
@@ -1897,12 +1989,12 @@ export class StreamingAudioExtractor {
         writeIdx = this.chromaHead;
         this.chromaHead = (this.chromaHead + 1) % this.chromaCap;
       }
-      this._projectSingleFrameToChroma(
+      this._projectSingleFrameAllPhases(
         hMag,
-        this.rawCqtRing,
-        this.rawAllRing,
-        this.rawMelRing,
-        writeIdx * 12
+        this.rawCqtRings,
+        this.rawMelRings,
+        this.sharpRings,
+        writeIdx
       );
       this.hpssCommittedFrames++;
     }
@@ -2013,11 +2105,11 @@ export class StreamingAudioExtractor {
         ? this.percRing[(f % ringCap) * N_BINS + k]
         : extraPerc[(f - stftCommitted) * N_BINS + k];
 
-    // 3. Temporarily finalize uncommitted HPSS tail frames (~8-13 frames)
+    // 3. Temporarily finalize uncommitted HPSS tail frames (~8-13 frames) across all 4 tuning phases
     const tailHpssCount = Math.max(0, totalStftExpected - this.hpssCommittedFrames);
-    const tailCqt = new Float32Array(tailHpssCount * 12);
-    const tailAll = new Float32Array(tailHpssCount * 12);
-    const tailMel = new Float32Array(tailHpssCount * 12);
+    const tailCqtRings = Array.from({ length: 4 }, () => new Float32Array(tailHpssCount * 12));
+    const tailMelRings = Array.from({ length: 4 }, () => new Float32Array(tailHpssCount * 12));
+    const tailSharpRings = Array.from({ length: 4 }, () => new Float32Array(tailHpssCount));
     const scratch = this._hpssScratch;
     const hMag = this._hMagFrame;
     const useHpss = totalStftExpected >= 5;
@@ -2040,7 +2132,7 @@ export class StreamingAudioExtractor {
       } else {
         for (let k = 0; k < N_BINS; k++) hMag[k] = getMag(f, k);
       }
-      this._projectSingleFrameToChroma(hMag, tailCqt, tailAll, tailMel, u * 12);
+      this._projectSingleFrameAllPhases(hMag, tailCqtRings, tailMelRings, tailSharpRings, u);
     }
 
     // 4. Assemble pitch-major [12 * nFrames] for the requested window (capped at rollingMaxSec)
@@ -2059,6 +2151,31 @@ export class StreamingAudioExtractor {
       nFrames--;
     }
 
+    // Select optimal quarter-tone tuning phase over the requested window (with hysteresis on live
+    // partial ticks to avoid boundary flicker, and stateless exact parity on final windowSec <= 0).
+    const sharpSums = new Float64Array(4);
+    const sharpCounts = new Int32Array(4);
+    const sharpCommitEnd = Math.min(availTotalFrames, this.chromaCount);
+    for (let q = 0; q < 4; q++) {
+      const sRing = this.sharpRings[q];
+      const tRing = tailSharpRings[q];
+      let sum = 0.0;
+      let cnt = 0;
+      for (let i = startOffsetInAvail; i < sharpCommitEnd; i++) {
+        const v = sRing[(this.chromaHead + i) % this.chromaCap];
+        if (v >= 0.0) { sum += v; cnt++; }
+      }
+      const tFrom = Math.max(0, startOffsetInAvail - this.chromaCount);
+      for (let u = tFrom; u < tailHpssCount; u++) {
+        const v = tRing[u];
+        if (v >= 0.0) { sum += v; cnt++; }
+      }
+      sharpSums[q] = sum;
+      sharpCounts[q] = cnt;
+    }
+    const bestQ = selectTuningPhase(sharpSums, sharpCounts, windowSec > 0 ? this._lastLiveTuningQ : -1);
+    if (windowSec > 0) this._lastLiveTuningQ = bestQ;
+
     // Include left history context (when available) so uniformFilterTime(5) & localContrastChroma
     // have exact context at the left edge of partial windows and produce frame-invariant features.
     const contrastHalf = (Math.max(5, Math.round(this.contrastSec * POOLED_FPS) | 1) >> 1) + 1;
@@ -2067,18 +2184,20 @@ export class StreamingAudioExtractor {
     const extStartInAvail = startOffsetInAvail - padStft;
     const extFrames = nFrames + padStft;
 
-    const rawAll = new Float32Array(12 * extFrames);
     const rawMel = new Float32Array(12 * extFrames);
     const rawCqt = new Float32Array(12 * extFrames);
+    const srcCqtRing = this.rawCqtRings[bestQ];
+    const srcMelRing = this.rawMelRings[bestQ];
+    const srcTailCqt = tailCqtRings[bestQ];
+    const srcTailMel = tailMelRings[bestQ];
 
     const committedUsed = Math.max(0, this.chromaCount - extStartInAvail);
     const committedStart = Math.max(0, extStartInAvail);
     for (let i = 0; i < committedUsed; i++) {
       const ringIdx = ((this.chromaHead + committedStart + i) % this.chromaCap) * 12;
       for (let p = 0; p < 12; p++) {
-        rawAll[p * extFrames + i] = this.rawAllRing[ringIdx + p];
-        rawMel[p * extFrames + i] = this.rawMelRing[ringIdx + p];
-        rawCqt[p * extFrames + i] = this.rawCqtRing[ringIdx + p];
+        rawMel[p * extFrames + i] = srcMelRing[ringIdx + p];
+        rawCqt[p * extFrames + i] = srcCqtRing[ringIdx + p];
       }
     }
 
@@ -2087,11 +2206,11 @@ export class StreamingAudioExtractor {
       const dstT = committedUsed + (u - tailStart);
       const srcOff = u * 12;
       for (let p = 0; p < 12; p++) {
-        rawAll[p * extFrames + dstT] = tailAll[srcOff + p];
-        rawMel[p * extFrames + dstT] = tailMel[srcOff + p];
-        rawCqt[p * extFrames + dstT] = tailCqt[srcOff + p];
+        rawMel[p * extFrames + dstT] = srcTailMel[srcOff + p];
+        rawCqt[p * extFrames + dstT] = srcTailCqt[srcOff + p];
       }
     }
+    const rawAll = censCompressChroma(rawCqt, extFrames);
 
     const fullDurationSec = totalResampExpected / TARGET_SR;
     const durationSec =
@@ -2121,6 +2240,7 @@ export class StreamingAudioExtractor {
     const committedPooledEnd = Math.floor(Math.max(0, this.hpssCommittedFrames - 2) / POOL);
     feat.startFrame = Math.floor(globalStftStart / POOL);
     feat.stableEndFrame = Math.max(feat.startFrame, committedPooledEnd - contrastHalf);
+    feat.tuningShift = TUNING_SHIFTS[bestQ];
     return feat;
   }
 }
