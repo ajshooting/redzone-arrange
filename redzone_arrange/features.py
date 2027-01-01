@@ -29,6 +29,7 @@ class MidiImprovedFeatures:
     melody_contrast: np.ndarray  # (12, T_pool) local-contrast melody chroma
     weighted_dtw: np.ndarray  # (12, T_full) frame-max normalized track-weighted chroma for DTW
     arpeggio_overlap: float = 0.0  # self-similarity of Track-0 melody to own Track-2 arpeggio (debias prior)
+    base_bpm: float = 165.0  # template reference BPM from MIDI tempo map
 
 
 @dataclass(frozen=True)
@@ -413,6 +414,30 @@ def build_track_weighted_chroma(
     return acc / max(total_w, 1e-8)
 
 
+def estimate_midi_base_bpm(pm: pretty_midi.PrettyMIDI, default_bpm: float = 165.0) -> float:
+    """Return the dominant tempo (BPM) from a PrettyMIDI tempo map."""
+    try:
+        times, tempi = pm.get_tempo_changes()
+    except Exception:
+        return default_bpm
+    if len(tempi) == 0:
+        return default_bpm
+    if len(tempi) == 1:
+        val = float(tempi[0])
+        return val if np.isfinite(val) and val > 10.0 else default_bpm
+    end_t = max(float(pm.get_end_time()), float(times[-1]) + 1.0)
+    best_bpm = float(tempi[0])
+    best_dur = -1.0
+    for idx, bpm in enumerate(tempi):
+        t0 = float(times[idx])
+        t1 = float(times[idx + 1]) if idx + 1 < len(times) else end_t
+        dur = max(0.0, t1 - t0)
+        if np.isfinite(bpm) and bpm > 10.0 and dur > best_dur:
+            best_dur = dur
+            best_bpm = float(bpm)
+    return best_bpm
+
+
 def extract_midi_improved(
     midi_path: str,
     fs: float = FPS,
@@ -483,6 +508,7 @@ def extract_midi_improved(
         melody_contrast=melody_contrast,
         weighted_dtw=weighted_dtw,
         arpeggio_overlap=arp_overlap,
+        base_bpm=estimate_midi_base_bpm(pm),
     )
 
 
@@ -518,17 +544,21 @@ def extract_audio_improved(
     ch_all = librosa.feature.chroma_cens(C=c_full, sr=sr, hop_length=hop_length, bins_per_octave=36)
 
     # 2. Melody-register CQT (C4..B6, the lead melody register 63-76 plus its harmonics).
-    #    Starting at C4 rather than G3 keeps chord and bass partials out of the melody cue;
-    #    on the 47-clip benchmark this lifted Top-3 / MRR with 167 candidate arranges.
-    y_mel = librosa.effects.preemphasis(y_h)
+    #    Reuse exact bins [3*36 : 6*36] of c_full multiplied by the analytical pre-emphasis
+    #    magnitude response |1 - 0.97 * exp(-j*2*pi*f/sr)|, eliminating a redundant 2nd CQT.
+    c_mel_bins = c_full[3 * 36 : 6 * 36]
+    mel_freqs = librosa.cqt_frequencies(
+        3 * 36, fmin=librosa.note_to_hz("C4"), bins_per_octave=36
+    ) * (2.0 ** (tuning / 36.0))
+    omega = (2.0 * np.pi * mel_freqs) / float(sr)
+    pre_gain = np.hypot(1.0 - 0.97 * np.cos(omega), 0.97 * np.sin(omega))
     ch_mel_raw = librosa.feature.chroma_cqt(
-        y=y_mel,
+        C=c_mel_bins * pre_gain[:, None],
         sr=sr,
         hop_length=hop_length,
         bins_per_octave=36,
         fmin=librosa.note_to_hz("C4"),
         n_octaves=3,
-        tuning=tuning,
     )
     ch_mel_raw = np.nan_to_num(ch_mel_raw, nan=0.0)
 

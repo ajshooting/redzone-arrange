@@ -78,6 +78,7 @@ def export_fingerprints(midi_glob: str, output_path: str) -> Dict[str, int]:
                 "frames": t_len,
                 "offset": byte_offset,
                 "arpOverlap": round(float(feat.arpeggio_overlap), 5),
+                "bpm": round(float(feat.base_bpm), 2),
             }
         )
         payload_chunks.append(track_blob)

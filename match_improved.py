@@ -168,7 +168,7 @@ def main() -> None:
                 ed = _fmt_time(args.start + seg.end_sec)
                 print(
                     f"  {st} - {ed} | {seg.name:26s} "
-                    f"shift={seg.shift:+d} conf={seg.confidence:.3f} sim={seg.similarity:.3f}"
+                    f"shift={seg.shift:+d} bpm={seg.bpm:5.1f} conf={seg.confidence:.3f} sim={seg.similarity:.3f}"
                 )
             continue
 
@@ -187,17 +187,20 @@ def main() -> None:
             labels[q_name] = lb
 
         mod_paths = diag.get("confirmed_modulation_paths", {})
+        est_bpms = diag.get("estimated_bpm", {})
         print("\n==================================================")
         print(f"Query: {q_name}")
         for i, (name, score, shift) in enumerate(ranked[: args.top_n], start=1):
             mark = " <-- TRUE" if lb == name else ""
+            bpm_val = est_bpms.get(name)
+            bpm_str = f" bpm={bpm_val:5.1f}" if bpm_val is not None else ""
             comp_path = mod_paths.get(name, ())
             mod_str = (
                 " mod=" + "->".join(f"{s:+d}" for s in comp_path)
                 if len(comp_path) > 1
                 else ""
             )
-            print(f" {i:2d}. {name:28s} score={score:+.4f} shift={shift:+d}{mod_str}{mark}")
+            print(f" {i:2d}. {name:28s} score={score:+.4f} shift={shift:+d}{bpm_str}{mod_str}{mark}")
 
     t_queries = time.perf_counter() - t_q0
     print(f"\nTotal query time: {t_queries:.2f}s ({t_queries / max(len(audio_paths), 1):.2f}s/query)")

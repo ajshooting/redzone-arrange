@@ -543,7 +543,7 @@ class TestImprovedMatcher(unittest.TestCase):
             "HIGH_ARP.mid": MidiImprovedFeatures(dummy, dummy, dummy, dummy, arpeggio_overlap=0.45),
             "LONG_2X.mid": MidiImprovedFeatures(dummy_long, dummy_long, dummy_long, dummy_long, arpeggio_overlap=0.28),
         }
-        cfg = ImprovedConfig(hubness_arp_weight=0.80, hubness_length_weight=0.02)
+        cfg = ImprovedConfig(hubness_arp_weight=0.80, hubness_arp_cap=0.08, hubness_arp_scale=0.06, hubness_length_weight=0.02)
         pen_j, pen_mc = compute_hubness_penalties(feats, cfg)
         # Never gives a negative penalty (bonus) to low-overlap tracks
         for name in feats:
@@ -552,9 +552,15 @@ class TestImprovedMatcher(unittest.TestCase):
         self.assertEqual(pen_mc["LOW.mid"], 0.0)
         self.assertEqual(pen_mc["MED1.mid"], 0.0)
         # High arpeggio overlap and 2x length are cleanly trimmed
-        self.assertGreater(pen_mc["HIGH_ARP.mid"], 0.08)
-        self.assertGreater(pen_j["HIGH_ARP.mid"], 0.05)
+        self.assertGreater(pen_mc["HIGH_ARP.mid"], 0.06)
+        self.assertGreater(pen_j["HIGH_ARP.mid"], 0.04)
         self.assertAlmostEqual(pen_mc["LONG_2X.mid"], 0.02, places=6)
+        # Extreme arpeggio overlap saturates smoothly at hubness_arp_cap instead of blowing up
+        ext_feats = dict(feats)
+        ext_feats["HIGH_ARP.mid"] = MidiImprovedFeatures(dummy, dummy, dummy, dummy, arpeggio_overlap=0.72)
+        _, pen_ext = compute_hubness_penalties(ext_feats, cfg)
+        self.assertGreater(pen_ext["HIGH_ARP.mid"], 0.07)
+        self.assertLessEqual(pen_ext["HIGH_ARP.mid"], 0.081)
 
     def test_short_clip_loop_seam_recovery(self) -> None:
         """Short clips straddling the 8-bar template loop seam must still rank #1."""
@@ -600,6 +606,73 @@ class TestImprovedMatcher(unittest.TestCase):
             )
             ref = float(np.nanmin(d[-1, :])) / max(len(wp), 1)
             self.assertAlmostEqual(got, ref, places=10)
+
+    def test_wide_bpm_discovery_rate_aligned_dtw_and_bpm_estimation(self) -> None:
+        """Wide-BPM scan + rate-aligned DTW + parabolic BPM refinement recover slow (82.5) and fast (220) clips."""
+        from redzone_arrange.matching import stretch_2d
+
+        rng = np.random.default_rng(2029)
+        n_midi = 180
+        shared_backing = normalize_framewise(rng.random((12, n_midi)))
+        midi_feats = {
+            f"SONG_{i}.mid": _make_synthetic_song(rng, shared_backing, n_midi, melody_seed=700 + i)
+            for i in range(6)
+        }
+        target = midi_feats["SONG_2.mid"]
+
+        for target_bpm, shift in [(82.5, -2), (220.0, 3)]:
+            rate = 165.0 / target_bpm
+            loop_w = np.concatenate([target.weighted_corr, target.weighted_corr], axis=1)
+            loop_m = np.concatenate([target.melody_corr, target.melody_corr], axis=1)
+            a_all = np.roll(stretch_2d(loop_w, rate), shift, axis=0)
+            a_mel = np.roll(stretch_2d(loop_m, rate), shift, axis=0)
+            af = AudioImprovedFeatures(
+                all_corr=a_all,
+                melody_corr=a_mel,
+                melody_contrast=local_contrast_chroma(a_mel, win_frames=17),
+                dtw_chroma=a_all,
+            )
+            cfg = ImprovedConfig(stage2_topk=3, stage2_shift_radius=0)
+            ranked, diag = rank_query_improved(af, midi_feats, cfg=cfg, pooled_fps=20.0)
+            self.assertEqual(ranked[0][0], "SONG_2.mid")
+            self.assertEqual(ranked[0][2], shift)
+            est_bpm = diag["estimated_bpm"]["SONG_2.mid"]
+            self.assertAlmostEqual(est_bpm, target_bpm, delta=2.5)
+
+    def test_non_165_template_canonical_bpm_normalization(self) -> None:
+        """A template authored at 140 BPM must match a 165 BPM query and report ~165 BPM."""
+        from redzone_arrange.matching import stretch_2d
+
+        rng = np.random.default_rng(2030)
+        n_165 = 180
+        shared = normalize_framewise(rng.random((12, n_165)))
+        midi_feats = {
+            f"SONG_{i}.mid": _make_synthetic_song(rng, shared, n_165, melody_seed=800 + i)
+            for i in range(5)
+        }
+        # Re-author SONG_1 at 140 BPM (stretched by 165/140)
+        orig = midi_feats["SONG_1.mid"]
+        s140 = 165.0 / 140.0
+        midi_feats["SONG_1.mid"] = MidiImprovedFeatures(
+            weighted_corr=stretch_2d(orig.weighted_corr, s140),
+            melody_corr=stretch_2d(orig.melody_corr, s140),
+            melody_contrast=stretch_2d(orig.melody_contrast, s140),
+            weighted_dtw=stretch_2d(orig.weighted_dtw, s140),
+            base_bpm=140.0,
+        )
+        # Query plays SONG_1 at 165 BPM (2 loops)
+        q_w = np.concatenate([orig.weighted_corr, orig.weighted_corr], axis=1)
+        q_m = np.concatenate([orig.melody_corr, orig.melody_corr], axis=1)
+        af = AudioImprovedFeatures(
+            all_corr=q_w,
+            melody_corr=q_m,
+            melody_contrast=local_contrast_chroma(q_m, win_frames=17),
+            dtw_chroma=q_w,
+        )
+        cfg = ImprovedConfig(stage2_topk=3, stage2_shift_radius=0)
+        ranked, diag = rank_query_improved(af, midi_feats, cfg=cfg, pooled_fps=20.0)
+        self.assertEqual(ranked[0][0], "SONG_1.mid")
+        self.assertAlmostEqual(diag["estimated_bpm"]["SONG_1.mid"], 165.0, delta=2.0)
 
 
 if __name__ == "__main__":
