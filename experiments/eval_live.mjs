@@ -253,10 +253,18 @@ for (const [ci, clip] of clips.entries()) {
     for (; pushed < upto; pushed += 4096) ext.pushChunk(clip.pcm.subarray(pushed, Math.min(upto, pushed + 4096)));
     pushed = upto;
     if (ext.getTailRms(opts.window) < 0.0012) continue; // the worker skips silent windows too
-    let feat = ext.extractFeatures(opts.window);
+    const effWin = opts.window > 0 && tempo.rate > 1.2 ? Math.min(20.0, opts.window * tempo.rate) : opts.window;
+    let feat = ext.extractFeatures(effWin);
     if (shiftAt) feat = applyMod(feat, shiftAt, t);
+    const wideGetter =
+      opts.window > 0 && effWin < 14.5 && ext.totalDurationSec > feat.durationSec + 1.0
+        ? () => {
+            const wf = ext.extractFeatures(Math.min(15.0, ext.totalDurationSec));
+            return shiftAt ? applyMod(wf, shiftAt, t) : wf;
+          }
+        : null;
     const t0 = performance.now();
-    const ranked = smoother.update(matchPartialLive(feat, db, cfg, tempo, t), t);
+    const ranked = smoother.update(matchPartialLive(feat, db, cfg, tempo, t, wideGetter), t);
     ms += performance.now() - t0;
 
     let si = 0;
