@@ -24,6 +24,8 @@ import {
   applyPiecewiseShift,
   attachKeyTracks,
   buildCanonicalTracksMeta,
+  buildPrescreenFromWide,
+  canReuseWideAsPrescreen,
   clearSessionCaches,
   combineLiveSubWindows,
   compressShiftPath,
@@ -49,6 +51,7 @@ import {
   matchFinal,
   matchPartial,
   matchPartialLive,
+  mergeCoreAndWideResults,
   mergeFinalShards,
   mergeLiveWindowWithDtw,
   mergePartialShards,
@@ -258,6 +261,25 @@ log(`PASS: matchPartial & matchFinal recovered ${target.name} (+${shift} semiton
   assert(pLow.rates.includes(0.88) && pLow.rates.includes(0.91), `low-edge probe rates=${pLow.rates}`);
   const pHigh = liveTempoProbePlan(ranked, db.tracks, 1.06, DEFAULT_CONFIG);
   assert(pHigh.rates.includes(1.09) && pHigh.rates.includes(1.12), `high-edge probe rates=${pHigh.rates}`);
+  // Edge rates (1.09 / 0.88) must stay on the fixed normal grid (always keeping 1.0 reachable, never entering wide drift)
+  const pEdgeHi = liveTempoProbePlan(ranked, db.tracks, 1.09, DEFAULT_CONFIG, 1.0);
+  assert(pEdgeHi.rates.includes(1.0) && pEdgeHi.rates.includes(1.12) && !pEdgeHi.rates.some((r) => r > 1.13), `edge-hi drifted: ${pEdgeHi.rates}`);
+  const pEdgeLo = liveTempoProbePlan(ranked, db.tracks, 0.88, DEFAULT_CONFIG, 1.0);
+  assert(pEdgeLo.rates.includes(1.0) && pEdgeLo.rates.includes(0.91) && !pEdgeLo.rates.some((r) => r < 0.87), `edge-lo drifted: ${pEdgeLo.rates}`);
+  // Wide regime probes a fixed geometric grid around anchorRate (no random-walk drift across steps)
+  const tWide = createLiveTempo(DEFAULT_CONFIG);
+  tWide.jumpTo(2.0, 10.0);
+  assert(tWide.anchorRate === 2.0, `expected anchorRate=2.0, got ${tWide.anchorRate}`);
+  const pW1 = liveTempoProbePlan(ranked, db.tracks, 2.06, DEFAULT_CONFIG, tWide.anchorRate);
+  assert(pW1.rates.includes(2.0) && pW1.rates.includes(2.12) && !pW1.rates.some((r) => r > 2.13), `wide grid drifted from anchor: ${pW1.rates}`);
+  // Ghost-key pruning: an unprobed historical edge rate with a high old score must never resurrect during a quiet dip
+  const tGhost = createLiveTempo(DEFAULT_CONFIG);
+  tGhost.update(2.0, new Map([[0.88, 0.90], [0.94, 0.50], [1.0, 0.50]]));
+  assert(Math.abs(tGhost.rate - 0.88) < 1e-4, "setup ghost test");
+  tGhost.update(4.0, new Map([[0.94, 0.60], [1.0, 0.80]])); // 0.88 no longer probed -> pruned
+  assert(Math.abs(tGhost.rate - 1.0) < 1e-4, "returned to 1.0");
+  tGhost.update(6.0, new Map([[0.94, 0.40], [1.0, 0.42]])); // quiet dip: stale 0.88 (0.90) must stay gone!
+  assert(Math.abs(tGhost.rate - 1.0) < 1e-4, `stale ghost rate resurrected: ${tGhost.rate}`);
   clearSessionCaches(db);
   log(`PASS: session tempo follows 6% faster audio (template rate ${tempo.rate}, top-1 ${ranked[0].name}, adaptive edge probe OK)`);
 }
@@ -928,6 +950,89 @@ log("PASS: StreamingAudioExtractor exact batch parity (standard + detuned), non-
     }
     for (const sdb of shardDbs) clearSessionCaches(sdb);
     log(`PASS: 4-shard wide-BPM Final bit-exact parity at 82.5 BPM (est=${single[0].bpm} BPM, all ${single.length} tracks identical)`);
+  }
+
+  // 14b. 4-shard non-circular wide-BPM Final bit-exact parity (exercises skipRates core-reuse + 0ms buildPrescreenFromWide)
+  {
+    const fastLongFeat = synthTempoClip(target, 220.0, 32.0, 2, 0.15); // 689f >= 600f -> non-circular, reuseCore & 0ms 1aRe!
+    const single = matchFinal(fastLongFeat, db);
+    clearSessionCaches(db);
+    assert(single[0].name === target.name && single[0].shift === 2 && Math.abs(single[0].bpm - 220.0) <= 1.5,
+      `non-circular wide Final 220 BPM failed: ${JSON.stringify(single[0])}`);
+
+    const { header: shHdr } = parseFingerprintsHeader(fpBuf);
+    const metaList = buildCanonicalTracksMeta(shHdr);
+    const W = 4;
+    const shardDbs = Array.from({ length: W }, (_, w) => {
+      const idxs = [];
+      for (let i = 0; i < metaList.length; i++) if (i % W === w) idxs.push(i);
+      return parseFingerprints(fpBuf, idxs);
+    });
+    const core = DEFAULT_CONFIG.anchorRates;
+    const coreS1a = shardDbs.map((sdb) => evalStage1aShard(fastLongFeat, sdb.tracks, penJoint, penMc, DEFAULT_CONFIG, null));
+    const coreStates = new Map();
+    for (const x of coreS1a) for (const [k, v] of x.statesByIdx) coreStates.set(k, v);
+    const wideCtx = createWideTempoCtx(fastLongFeat, DEFAULT_CONFIG, { skipRates: core });
+    assert(!wideCtx.wideRates.some((r) => Math.abs(r - 1.0) < 1e-4), "skipRates should omit core 1.0");
+    const wideLists = shardDbs.map((sdb) => evalWideTempoBatch(sdb.tracks, wideCtx, penJoint, penMc, DEFAULT_CONFIG));
+    const unified = mergeCoreAndWideResults(core, coreStates, wideCtx.wideRates, wideLists, metaList.length, penJoint, penMc);
+    const activeRates = selectFinalAnchorRatesFromWide([unified.batchList], metaList.length, unified.wideRates, DEFAULT_CONFIG, true, fastLongFeat.frames);
+    assert(canReuseWideAsPrescreen(DEFAULT_CONFIG, fastLongFeat.frames, activeRates), "expected prescreen reuse on 32s 220 BPM");
+    const synth = buildPrescreenFromWide(unified.wideRates, unified.batchList, activeRates, penJoint, penMc);
+    const shardCtxs = shardDbs.map((_, w) => {
+      const stMap = new Map();
+      for (const tr of shardDbs[w].tracks) stMap.set(tr.globalIdx, synth.statesByIdx.get(tr.globalIdx));
+      return {
+        useCoarseToFine: true,
+        circular: false,
+        prescreen: true,
+        rates: activeRates,
+        audioFeatsByR: null,
+        audioFftCachesByR: null,
+        statesByIdx: stMap,
+        audioStretchCache: new Map(),
+        audioFftCachesByKey: new Map(),
+        coarseItems: synth.coarseItems.filter((it) => it.globalIdx % W === w),
+      };
+    });
+    let coarseLists = [synth.coarseItems];
+    const fullTargets = selectStage1FullTargets(coarseLists, metaList.length, true, DEFAULT_CONFIG);
+    const fullItems = shardDbs.map((sdb, w) =>
+      evalStage1aFullShard(fastLongFeat, sdb.tracks, shardCtxs[w], fullTargets.filter((idx) => idx % W === w), penJoint, penMc, DEFAULT_CONFIG)
+    );
+    const merged = mergeStage1aFull(coarseLists, fullItems);
+    coarseLists = merged.coarseItemLists;
+    const offsets = { offJ: merged.offJ, offM: merged.offM };
+    const refineTargets = selectStage1RefineTargets(coarseLists, metaList.length, DEFAULT_CONFIG, activeRates);
+    const s1b = shardDbs.map((sdb, w) =>
+      evalStage1bRefineShard(fastLongFeat, sdb.tracks, shardCtxs[w], refineTargets.filter((idx) => idx % W === w), penJoint, penMc, DEFAULT_CONFIG, offsets)
+    );
+    const useWin = shouldUseMultiWindow(fastLongFeat, DEFAULT_CONFIG);
+    const winRes = useWin
+      ? shardDbs.map((sdb, w) => evalWindowShard(fastLongFeat, sdb.tracks, s1b[w].detailsByIdx, penJoint, penMc, DEFAULT_CONFIG))
+      : null;
+    const mergedS1 = mergeStage1AndSelectShortlist(metaList, s1b.map((x) => x.items), winRes, useWin, DEFAULT_CONFIG);
+    const dtwRes = shardDbs.map((sdb, w) =>
+      evalStage2DtwShard(fastLongFeat, sdb.tracks, s1b[w].detailsByIdx, mergedS1.shortlist.filter((idx) => idx % W === w), DEFAULT_CONFIG)
+    );
+    const shardRanked = mergeFinalShards(metaList, mergedS1, dtwRes, useWin, DEFAULT_CONFIG);
+    const ktReqs = keyTrackRequests(shardRanked, DEFAULT_CONFIG);
+    const shardFinal = attachKeyTracks(
+      shardRanked,
+      shardDbs.flatMap((sdb) => evalKeyTrackShard(fastLongFeat, sdb.tracks, ktReqs, DEFAULT_CONFIG)),
+      DEFAULT_CONFIG
+    );
+    for (let i = 0; i < single.length; i++) {
+      assert(
+        single[i].name === shardFinal[i].name &&
+          single[i].shift === shardFinal[i].shift &&
+          single[i].bpm === shardFinal[i].bpm &&
+          Math.abs(single[i].score - shardFinal[i].score) < 1e-12,
+        `4-shard non-circular wide parity mismatch at rank ${i}`
+      );
+    }
+    for (const sdb of shardDbs) clearSessionCaches(sdb);
+    log(`PASS: 4-shard non-circular wide-BPM Final bit-exact parity at 220 BPM (core-reuse + 0ms prescreen, est=${single[0].bpm} BPM)`);
   }
 
   // 15. Canonical 165 BPM normalization of non-165 templates (e.g. MELANCHOLIC 140 BPM -> 165 BPM) & warm-up steps

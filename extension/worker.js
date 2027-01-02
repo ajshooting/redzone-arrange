@@ -17,6 +17,8 @@ import {
   DEFAULT_CONFIG,
   attachKeyTracks,
   buildCanonicalTracksMeta,
+  buildPrescreenFromWide,
+  canReuseWideAsPrescreen,
   clearSessionCaches,
   combineLiveSubWindows,
   computeHubnessPenalties,
@@ -32,6 +34,7 @@ import {
   liveSubWindowRanges,
   matchFinal,
   matchPartialLive,
+  mergeCoreAndWideResults,
   mergeFinalShards,
   mergeLiveWindowWithDtw,
   mergeStage1AndSelectShortlist,
@@ -215,22 +218,26 @@ async function dispatchBatches(items, batchSize, makeMsg) {
 
 async function runMatchPartial(feat, tSec, curExt = null) {
   if (!pool) {
-    return matchPartialLive(feat, singleDb, DEFAULT_CONFIG, liveTempo, tSec);
+    const wideGetter =
+      curExt && feat.durationSec < 14.5 && curExt.totalDurationSec > feat.durationSec + 1.0
+        ? () => curExt.extractFeatures(Math.min(15.0, curExt.totalDurationSec))
+        : null;
+    return matchPartialLive(feat, singleDb, DEFAULT_CONFIG, liveTempo, tSec, wideGetter);
   }
   const tracking = liveTempoEnabled(DEFAULT_CONFIG);
-  const lightFeat = lightLiveFeat(feat);
-  const scoreAt = async (rate) => {
+  const scoreFeatAt = async (featObj, rate) => {
+    const lf = lightLiveFeat(featObj);
     // Long live windows (including 120 s "whole") are judged as anchored circular sub-windows
     // (10 s at normal speed, scaled up to 20 s for slow songs so enough bars stay in each window).
-    const ranges = liveSubWindowRanges(feat.frames, DEFAULT_CONFIG, feat.startFrame || 0, rate || 1.0);
+    const ranges = liveSubWindowRanges(featObj.frames, DEFAULT_CONFIG, featObj.startFrame || 0, rate || 1.0);
     const fuseCfg = liveFusionConfig(DEFAULT_CONFIG, Boolean(ranges));
     if (!ranges) {
       const replies = await Promise.all(
-        pool.map((entry) => sendWorkerReq(entry, { type: "PARTIAL_LIVE_SHARD", feat: lightFeat, rate, ranges: null }))
+        pool.map((entry) => sendWorkerReq(entry, { type: "PARTIAL_LIVE_SHARD", feat: lf, rate, ranges: null }))
       );
       const s1 = selectLiveDtwShortlist(tracksMeta, replies.map((r) => r.itemsPerWindow[0]), fuseCfg);
       let dtwReplies = null;
-      if (s1.shortlist.length > 0 && lightFeat.dtwChroma) {
+      if (s1.shortlist.length > 0 && lf.dtwChroma) {
         dtwReplies = await Promise.all(
           pool.map((entry) =>
             sendWorkerReq(entry, { type: "PARTIAL_LIVE_DTW_SHARD", shortlistsPerWin: [s1.shortlist], ranges: null })
@@ -252,7 +259,7 @@ async function runMatchPartial(feat, tSec, curExt = null) {
     const missRanges = [];
     const cacheMetas = new Array(nWin);
     for (let w = 0; w < nWin; w++) {
-      const meta = liveSubWindowCacheKey(feat, ranges[w][0], ranges[w][1], rate);
+      const meta = liveSubWindowCacheKey(featObj, ranges[w][0], ranges[w][1], rate);
       cacheMetas[w] = meta;
       if (meta) {
         let hit = liveCompletedWins.get(meta.key);
@@ -268,7 +275,7 @@ async function runMatchPartial(feat, tSec, curExt = null) {
 
     if (missRanges.length > 0) {
       const replies = await Promise.all(
-        pool.map((entry) => sendWorkerReq(entry, { type: "PARTIAL_LIVE_SHARD", feat: lightFeat, rate, ranges: missRanges }))
+        pool.map((entry) => sendWorkerReq(entry, { type: "PARTIAL_LIVE_SHARD", feat: lf, rate, ranges: missRanges }))
       );
       const nMiss = missRanges.length;
       const s1States = new Array(nMiss);
@@ -281,7 +288,7 @@ async function runMatchPartial(feat, tSec, curExt = null) {
         if (s1.shortlist.length > 0) anyShortlist = true;
       }
       let dtwReplies = null;
-      if (anyShortlist && lightFeat.dtwChroma) {
+      if (anyShortlist && lf.dtwChroma) {
         dtwReplies = await Promise.all(
           pool.map((entry) =>
             sendWorkerReq(entry, { type: "PARTIAL_LIVE_DTW_SHARD", shortlistsPerWin, ranges: missRanges })
@@ -310,8 +317,10 @@ async function runMatchPartial(feat, tSec, curExt = null) {
     }
     return { newest: lists[0], ranked: combineLiveSubWindows(lists), ranges };
   };
+  const scoreAt = (rate) => scoreFeatAt(feat, rate);
 
   let rate = tracking ? liveTempo.rate : null;
+  let activeFeat = feat;
   let res = await scoreAt(rate);
   let topConf = res.newest[0]?.confidence ?? 0;
 
@@ -320,9 +329,13 @@ async function runMatchPartial(feat, tSec, curExt = null) {
   const liveWideMinF = DEFAULT_CONFIG.liveWideMinFrames ?? 120;
   if (tracking && feat.frames >= liveWideMinF && liveTempo.shouldWideProbe(tSec, topConf)) {
     liveTempo.markWideProbed(tSec);
-    const wideMaxF = Math.round(16.0 * POOLED_FPS);
+    const wideMaxF = Math.round(15.0 * POOLED_FPS);
+    let wideSrc = feat;
+    if (curExt && feat.durationSec < 14.5 && curExt.totalDurationSec > feat.durationSec + 1.0) {
+      wideSrc = curExt.extractFeatures(Math.min(15.0, curExt.totalDurationSec));
+    }
     const wideFeat =
-      feat.frames > wideMaxF ? sliceLiveWindow(feat, feat.frames - wideMaxF, feat.frames) : feat;
+      wideSrc.frames > wideMaxF ? sliceLiveWindow(wideSrc, wideSrc.frames - wideMaxF, wideSrc.frames) : wideSrc;
     const wideLight = lightLiveFeat(wideFeat);
     const wideReplies = await Promise.all(
       pool.map((entry) => sendWorkerReq(entry, { type: "LIVE_WIDE_TEMPO_SHARD", feat: wideLight }))
@@ -336,10 +349,19 @@ async function runMatchPartial(feat, tSec, curExt = null) {
       DEFAULT_CONFIG
     );
     if (jumpRate !== null) {
-      const candRes = await scoreAt(jumpRate);
+      let verifyFeat = feat;
+      if (jumpRate > 1.2 && wideFeat.frames > feat.frames) {
+        const vCapF = Math.max(feat.frames, Math.round(7.5 * jumpRate * POOLED_FPS));
+        verifyFeat =
+          wideFeat.frames > vCapF
+            ? sliceLiveWindow(wideFeat, wideFeat.frames - vCapF, wideFeat.frames)
+            : wideFeat;
+      }
+      const candRes = await scoreFeatAt(verifyFeat, jumpRate);
       const candConf = candRes.newest[0]?.confidence ?? 0;
       if (candConf >= Math.max(topConf + 18, 45)) {
         rate = liveTempo.jumpTo(jumpRate, tSec);
+        activeFeat = verifyFeat;
         res = candRes;
         topConf = candConf;
         jumpedWide = true;
@@ -352,11 +374,11 @@ async function runMatchPartial(feat, tSec, curExt = null) {
     const targetSec = Math.min(24.0, Math.max(newestFeat.durationSec, sameSec));
     let bpmFeat = newestFeat;
     const maxF = Math.round(targetSec * POOLED_FPS);
-    if (feat.frames > newestFeat.frames && maxF > newestFeat.frames) {
+    if (activeFeat.frames > newestFeat.frames && maxF > newestFeat.frames) {
       bpmFeat =
-        feat.frames > maxF
-          ? sliceLiveWindow(feat, feat.frames - maxF, feat.frames)
-          : feat;
+        activeFeat.frames > maxF
+          ? sliceLiveWindow(activeFeat, activeFeat.frames - maxF, activeFeat.frames)
+          : activeFeat;
     } else if (curExt && targetSec >= 12.0 && curExt.totalDurationSec >= 12.0 && newestFeat.durationSec < targetSec - 1.5) {
       // Even in 10s fast-switching mode, pull up to 24s of the same locked song from the
       // already-committed rolling ring buffer (~0.5ms) for sharp, jitter-free BPM estimation.
@@ -373,11 +395,11 @@ async function runMatchPartial(feat, tSec, curExt = null) {
   };
 
   if (tracking && !jumpedWide && liveTempo.shouldProbe(tSec, topConf)) {
-    const newestFeat = res.ranges ? sliceLiveWindow(feat, res.ranges[0][0], res.ranges[0][1]) : feat;
+    const newestFeat = res.ranges ? sliceLiveWindow(activeFeat, res.ranges[0][0], res.ranges[0][1]) : activeFeat;
     const nextRate = await updateLiveTempo(newestFeat, res.newest, tSec);
     if (Math.abs(nextRate - rate) > 1e-4) {
       rate = nextRate;
-      res = await scoreAt(rate);
+      res = await scoreFeatAt(activeFeat, rate);
       topConf = res.newest[0]?.confidence ?? 0;
     }
   }
@@ -385,7 +407,7 @@ async function runMatchPartial(feat, tSec, curExt = null) {
   if (tracking && res.newest[0]) {
     const sameSec = liveTempo.noteTopTrack(res.newest[0].globalIdx, tSec);
     if ((jumpedWide && topConf >= 30) || liveTempo.shouldRefineBpm(tSec, topConf)) {
-      const newestFeat = res.ranges ? sliceLiveWindow(feat, res.ranges[0][0], res.ranges[0][1]) : feat;
+      const newestFeat = res.ranges ? sliceLiveWindow(activeFeat, res.ranges[0][0], res.ranges[0][1]) : activeFeat;
       await refineLiveTopBpm(newestFeat, res.newest[0], sameSec);
     }
   }
@@ -436,7 +458,7 @@ function lightLiveFeat(feat) {
 // Try the other tempo candidates on the newest window's top songs (in their shard workers)
 // and let the session tempo follow. Returns the (possibly new) session rate.
 async function updateLiveTempo(feat, newestRanked, tSec) {
-  const plan = liveTempoProbePlan(newestRanked, tracksMeta, liveTempo.rate, DEFAULT_CONFIG);
+  const plan = liveTempoProbePlan(newestRanked, tracksMeta, liveTempo.rate, DEFAULT_CONFIG, liveTempo.anchorRate);
   const tops = new Map([[liveTempo.rate, plan.currentTop]]);
   const lightFeat = lightLiveFeat(feat);
   const replies = await Promise.all(
@@ -486,43 +508,80 @@ async function runMatchFinal(feat, onProgress) {
 
   if (shouldTriggerWideFromCore(coarseLists, n, DEFAULT_CONFIG)) {
     if (notify) notify("広域テンポ帯を探索中…", 28);
+    const core = DEFAULT_CONFIG.anchorRates && DEFAULT_CONFIG.anchorRates.length >= 3
+      ? DEFAULT_CONFIG.anchorRates
+      : [0.92, 1.0, 1.08];
+    const reuseCore = prescreened && !circular && feat.frames >= 600;
     const wideBeginReplies = await Promise.all(
-      pool.map((entry) => sendWorkerReq(entry, { type: "FINAL_WIDE_BEGIN", feat: null }))
+      pool.map((entry) =>
+        sendWorkerReq(entry, { type: "FINAL_WIDE_BEGIN", feat: null, skipRates: reuseCore ? core : null })
+      )
     );
     const wideRates = wideBeginReplies[0].wideRates;
     const wideReplies = await dispatchBatches(allIdxs, preBatchSize, (idxs) => ({
       type: "FINAL_WIDE_BATCH",
       idxs,
     }));
+    const unified = reuseCore
+      ? mergeCoreAndWideResults(
+          core,
+          stateByIdx,
+          wideRates,
+          wideReplies.map((r) => r.results),
+          n,
+          penJointGlobal,
+          penMcGlobal
+        )
+      : { wideRates, batchList: wideReplies.flatMap((r) => r.results) };
+    const allowHybrid = !circular;
     const picked = selectFinalAnchorRatesFromWide(
-      wideReplies.map((r) => r.results),
+      [unified.batchList],
       n,
-      wideRates,
-      DEFAULT_CONFIG
+      unified.wideRates,
+      DEFAULT_CONFIG,
+      allowHybrid,
+      feat.frames
     );
-    const core = DEFAULT_CONFIG.anchorRates && DEFAULT_CONFIG.anchorRates.length >= 3
-      ? DEFAULT_CONFIG.anchorRates
-      : [0.92, 1.0, 1.08];
     const sameAsCore =
       picked.length === core.length && picked.every((r, i) => Math.abs(r - core[i]) < 1e-4);
     if (!sameAsCore) {
       activeAnchorRates = picked;
-      beginReplies = await Promise.all(
-        pool.map((entry) =>
-          sendWorkerReq(entry, { type: "FINAL_BEGIN", feat: null, activeRates: activeAnchorRates })
-        )
-      );
-      prescreened = beginReplies[0].prescreen === true;
-      circular = beginReplies[0].circular === true;
-      s1aReplies = await dispatchBatches(allIdxs, preBatchSize, (idxs) => ({
-        type: "FINAL_STAGE1A_BATCH",
-        idxs,
-      }));
-      stateByIdx = new Array(n);
-      for (const r of s1aReplies) {
-        for (const s of r.states) stateByIdx[s.globalIdx] = s.state;
+      const synth = canReuseWideAsPrescreen(DEFAULT_CONFIG, feat.frames, activeAnchorRates)
+        ? buildPrescreenFromWide(unified.wideRates, unified.batchList, activeAnchorRates, penJointGlobal, penMcGlobal)
+        : null;
+      if (synth) {
+        beginReplies = await Promise.all(
+          pool.map((entry) =>
+            sendWorkerReq(entry, {
+              type: "FINAL_BEGIN",
+              feat: null,
+              activeRates: activeAnchorRates,
+              skipPrescreenPrep: true,
+            })
+          )
+        );
+        prescreened = beginReplies[0].prescreen === true;
+        circular = beginReplies[0].circular === true;
+        stateByIdx = synth.stateByIdx;
+        coarseLists = [synth.coarseItems];
+      } else {
+        beginReplies = await Promise.all(
+          pool.map((entry) =>
+            sendWorkerReq(entry, { type: "FINAL_BEGIN", feat: null, activeRates: activeAnchorRates })
+          )
+        );
+        prescreened = beginReplies[0].prescreen === true;
+        circular = beginReplies[0].circular === true;
+        s1aReplies = await dispatchBatches(allIdxs, preBatchSize, (idxs) => ({
+          type: "FINAL_STAGE1A_BATCH",
+          idxs,
+        }));
+        stateByIdx = new Array(n);
+        for (const r of s1aReplies) {
+          for (const s of r.states) stateByIdx[s.globalIdx] = s.state;
+        }
+        coarseLists = s1aReplies.map((r) => r.coarseItems);
       }
-      coarseLists = s1aReplies.map((r) => r.coarseItems);
     }
   }
 
@@ -738,7 +797,9 @@ self.onmessage = async (event) => {
         }
 
         const t0 = performance.now();
-        const feat = curExt.extractFeatures(winSec);
+        const effWinSec =
+          winSec > 0 && liveTempo.rate > 1.2 ? Math.min(20.0, winSec * liveTempo.rate) : winSec;
+        const feat = curExt.extractFeatures(effWinSec);
         const dspMs = Math.round(performance.now() - t0);
 
         const t1 = performance.now();

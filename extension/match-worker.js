@@ -169,7 +169,7 @@ self.onmessage = (event) => {
         DEFAULT_CONFIG.liveWideMinStretchedFrames !== DEFAULT_CONFIG.wideMinStretchedFrames
           ? { ...DEFAULT_CONFIG, wideMinStretchedFrames: DEFAULT_CONFIG.liveWideMinStretchedFrames }
           : DEFAULT_CONFIG;
-      const wCtx = createWideTempoCtx(msg.feat, liveWideCfg);
+      const wCtx = createWideTempoCtx(msg.feat, liveWideCfg, { maxTemplateSec: 10.5, slowTemplateSec: 7.5 });
       const results = evalWideTempoBatch(shardTracks, wCtx, penJoint, penMc, liveWideCfg);
       self.postMessage({ reqId, ok: true, results, wideRates: wCtx.wideRates });
       return;
@@ -189,7 +189,11 @@ self.onmessage = (event) => {
       warmSteps = [];
       if (msg.feat) activeFeat = msg.feat;
       if (!activeFeat) throw new Error("Final feature missing");
-      wideCtx = createWideTempoCtx(activeFeat, DEFAULT_CONFIG);
+      wideCtx = createWideTempoCtx(
+        activeFeat,
+        DEFAULT_CONFIG,
+        msg.skipRates ? { skipRates: msg.skipRates } : null
+      );
       self.postMessage({ reqId, ok: true, wideRates: wideCtx.wideRates });
       return;
     }
@@ -208,7 +212,12 @@ self.onmessage = (event) => {
       if (msg.feat) activeFeat = msg.feat;
       if (!activeFeat) throw new Error("Final feature missing");
       wideCtx = null;
-      stage1aCtx = createFinalWorkerCtx(activeFeat, DEFAULT_CONFIG, msg.activeRates || null);
+      stage1aCtx = createFinalWorkerCtx(
+        activeFeat,
+        DEFAULT_CONFIG,
+        msg.activeRates || null,
+        Boolean(msg.skipPrescreenPrep)
+      );
       detailsByIdx = null;
       winCtx = {};
       dtwCtx = {};
