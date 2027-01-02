@@ -674,6 +674,36 @@ class TestImprovedMatcher(unittest.TestCase):
         self.assertEqual(ranked[0][0], "SONG_1.mid")
         self.assertAlmostEqual(diag["estimated_bpm"]["SONG_1.mid"], 165.0, delta=2.0)
 
+    def test_long_target_two_pass_dtw_matches_librosa_and_bandlimited_hpss(self) -> None:
+        """2-pass branchless DTW (M > 2*N + 64) matches librosa exactly, and band-limited HPSS preserves pitch."""
+        import librosa
+        from redzone_arrange.features import extract_audio_improved
+        from redzone_arrange.matching import subseq_dtw_score
+
+        rng = np.random.default_rng(2031)
+        a = normalize_framewise(rng.random((12, 60)))
+        m = normalize_framewise(rng.random((12, 260)))  # M > 2*N + 64 triggers 2-pass path
+        got = subseq_dtw_score(a, m, shift=3)
+        shifted = np.roll(m, 3, axis=0)
+        cost = np.clip(1.0 - (a.T @ shifted), 0.0, 2.0)
+        d, wp = librosa.sequence.dtw(
+            C=cost,
+            subseq=True,
+            step_sizes_sigma=np.array([[1, 1], [1, 2], [2, 1]]),
+            weights_add=np.array([0.0, 0.1, 0.1]),
+        )
+        ref = float(np.nanmin(d[-1, :])) / max(len(wp), 1)
+        self.assertAlmostEqual(got, ref, places=10)
+
+        # Synthetic A4 (440 Hz -> PC 9) + E5 (659.25 Hz -> PC 4) tone through band-limited HPSS
+        sr = 22050
+        t = np.arange(int(sr * 2.5), dtype=np.float32) / float(sr)
+        y = (0.5 * np.sin(2.0 * np.pi * 440.0 * t) + 0.35 * np.sin(2.0 * np.pi * 659.255 * t)).astype(np.float32)
+        af = extract_audio_improved(y, sr=sr)
+        mean_pc = np.mean(af.melody_corr[:, 4:-4], axis=1)
+        top2 = set(np.argsort(mean_pc)[-2:].tolist())
+        self.assertEqual(top2, {4, 9})
+
 
 if __name__ == "__main__":
     unittest.main()

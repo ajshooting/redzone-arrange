@@ -131,6 +131,8 @@ class ImprovedConfig:
     wide_min_stretched_frames: int = 96
     wide_core_prior_z: float = 0.75
     wide_min_trigger_z: float = 3.8
+    wide_grey_min_z: float = 3.35
+    wide_grey_min_excess: float = 0.062
     wide_dual_core_margin_z: float = 2.0
     wide_min_excess: float = 0.085
     wide_core_skip_z: float = 4.8
@@ -346,6 +348,7 @@ def block_corr_joint_and_mc(
     midi_fft_cache: Optional[Dict[Tuple[object, int, int], Tuple[np.ndarray, np.ndarray, np.ndarray]]] = None,
     circular: bool = False,
     midi_cache_id: Optional[Tuple[int, int]] = None,
+    fast_float32: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool]:
     """Compute exact per-block (E_joint, E_mc, E_all, blens, midi_is_shorter) across ALL lags L0.
 
@@ -377,9 +380,12 @@ def block_corr_joint_and_mc(
     max_blen = int(np.max(blens))
     wrap_pad = max(max_blen - 1, 0) if use_circ else 0
     n_fft = fft.next_fast_len((tm_orig + wrap_pad) if use_circ else long_len)
+    f_dtype = np.float32 if fast_float32 else np.float64
+    c_dtype = np.complex64 if fast_float32 else np.complex128
+    dt_tag = 1 if fast_float32 else 0
 
     def _batch_short_fft2(s_a: np.ndarray, s_m: np.ndarray, s_c: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        sb = np.zeros((3, n_blocks, 12, max_blen), dtype=np.float64)
+        sb = np.zeros((3, n_blocks, 12, max_blen), dtype=f_dtype)
         for q in range(n_blocks):
             s0, s1 = int(edges[q]), int(edges[q + 1])
             bl = s1 - s0
@@ -392,15 +398,15 @@ def block_corr_joint_and_mc(
 
     m_id: object = midi_cache_id if midi_cache_id is not None else id(m_all)
     if midi_is_shorter:
-        a_key = (id(a_all), n_fft, 0)
+        a_key = (id(a_all), n_fft, dt_tag)
         if audio_fft_cache is not None and a_key in audio_fft_cache:
             fl_a, fl_m, fl_c = audio_fft_cache[a_key]
         else:
-            fl = _rfft2_pitch_time(np.stack((a_all, a_mel, a_con), axis=0), n_fft)
+            fl = _rfft2_pitch_time(np.stack((a_all, a_mel, a_con), axis=0).astype(f_dtype, copy=False), n_fft)
             fl_a, fl_m, fl_c = fl[0], fl[1], fl[2]
             if audio_fft_cache is not None:
                 audio_fft_cache[a_key] = (fl_a, fl_m, fl_c)
-        m_key = (m_id, n_fft, n_blocks)
+        m_key = (m_id, n_fft, n_blocks * 2 + dt_tag)
         if midi_fft_cache is not None and m_key in midi_fft_cache:
             fs_a, fs_m, fs_c = midi_fft_cache[m_key]
         else:
@@ -408,11 +414,11 @@ def block_corr_joint_and_mc(
             if midi_fft_cache is not None:
                 midi_fft_cache[m_key] = (fs_a, fs_m, fs_c)
     else:
-        m_key = (m_id, n_fft, -(wrap_pad + 1) if use_circ else 0)
+        m_key = (m_id, n_fft, -((wrap_pad + 1) * 2 + dt_tag) if use_circ else -(1 + dt_tag))
         if midi_fft_cache is not None and m_key in midi_fft_cache:
             fl_a, fl_m, fl_c = midi_fft_cache[m_key]
         else:
-            m3 = np.stack((m_all, m_mel, m_con), axis=0)
+            m3 = np.stack((m_all, m_mel, m_con), axis=0).astype(f_dtype, copy=False)
             if use_circ and wrap_pad > 0:
                 reps = (wrap_pad // tm_orig) + 2
                 m_stack = np.tile(m3, (1, 1, reps))[:, :, : tm_orig + wrap_pad]
@@ -422,7 +428,7 @@ def block_corr_joint_and_mc(
             fl_a, fl_m, fl_c = fl[0], fl[1], fl[2]
             if midi_fft_cache is not None:
                 midi_fft_cache[m_key] = (fl_a, fl_m, fl_c)
-        a_key = (id(a_all), n_fft, n_blocks)
+        a_key = (id(a_all), n_fft, n_blocks * 2 + dt_tag)
         if audio_fft_cache is not None and a_key in audio_fft_cache:
             fs_a, fs_m, fs_c = audio_fft_cache[a_key]
         else:
@@ -432,12 +438,12 @@ def block_corr_joint_and_mc(
 
     w_mc_raw = cfg.w_mel + cfg.w_contrast
     w_mc_denom = max(w_mc_raw, 1e-8)
-    wm_n = cfg.w_mel / w_mc_denom
-    wc_n = cfg.w_contrast / w_mc_denom
+    wm_n = f_dtype(cfg.w_mel / w_mc_denom)
+    wc_n = f_dtype(cfg.w_contrast / w_mc_denom)
     w_sum = max(cfg.w_all + w_mc_raw, 1e-8)
 
     # Stack `all` and `mc` spectra into one batched 2D inverse FFT call across all blocks & shifts.
-    spec_pair = np.empty((2, n_blocks, 12, fl_a.shape[-1]), dtype=np.complex128)
+    spec_pair = np.empty((2, n_blocks, 12, fl_a.shape[-1]), dtype=c_dtype)
     np.multiply(fl_a[None, :, :], fs_a, out=spec_pair[0])
     np.multiply(fl_m[None, :, :], fs_m, out=spec_pair[1])
     spec_pair[1] *= wm_n
@@ -451,28 +457,30 @@ def block_corr_joint_and_mc(
         dtype=np.intp,
     )
 
-    E_all = np.empty((n_blocks, n_shifts, n_valid), dtype=np.float64)
-    E_mc = np.empty((n_blocks, n_shifts, n_valid), dtype=np.float64)
+    E_all = np.empty((n_blocks, n_shifts, n_valid), dtype=f_dtype)
+    E_mc = np.empty((n_blocks, n_shifts, n_valid), dtype=f_dtype)
     for q in range(n_blocks):
         s0 = int(edges[q])
         bl = int(blens[q])
-        inv_b = 1.0 / max(bl, 1)
+        inv_b = f_dtype(1.0 / max(bl, 1))
         if use_circ:
             s0_mod = s0 % tm_orig
             split = tm_orig - s0_mod
             if s0_mod == 0:
-                E_all[q] = np.clip(raw_all[q, shift_idx, :tm_orig] * inv_b, -1.0, 1.0)
-                E_mc[q] = np.clip(raw_mc[q, shift_idx, :tm_orig] * inv_b, -1.0, 1.0)
+                np.multiply(raw_all[q, shift_idx, :tm_orig], inv_b, out=E_all[q])
+                np.multiply(raw_mc[q, shift_idx, :tm_orig], inv_b, out=E_mc[q])
             else:
-                E_all[q, :, :split] = np.clip(raw_all[q, shift_idx, s0_mod:tm_orig] * inv_b, -1.0, 1.0)
-                E_all[q, :, split:] = np.clip(raw_all[q, shift_idx, :s0_mod] * inv_b, -1.0, 1.0)
-                E_mc[q, :, :split] = np.clip(raw_mc[q, shift_idx, s0_mod:tm_orig] * inv_b, -1.0, 1.0)
-                E_mc[q, :, split:] = np.clip(raw_mc[q, shift_idx, :s0_mod] * inv_b, -1.0, 1.0)
+                np.multiply(raw_all[q, shift_idx, s0_mod:tm_orig], inv_b, out=E_all[q, :, :split])
+                np.multiply(raw_all[q, shift_idx, :s0_mod], inv_b, out=E_all[q, :, split:])
+                np.multiply(raw_mc[q, shift_idx, s0_mod:tm_orig], inv_b, out=E_mc[q, :, :split])
+                np.multiply(raw_mc[q, shift_idx, :s0_mod], inv_b, out=E_mc[q, :, split:])
         else:
-            E_all[q] = np.clip(raw_all[q, shift_idx, s0 : s0 + n_valid] * inv_b, -1.0, 1.0)
-            E_mc[q] = np.clip(raw_mc[q, shift_idx, s0 : s0 + n_valid] * inv_b, -1.0, 1.0)
+            np.multiply(raw_all[q, shift_idx, s0 : s0 + n_valid], inv_b, out=E_all[q])
+            np.multiply(raw_mc[q, shift_idx, s0 : s0 + n_valid], inv_b, out=E_mc[q])
 
-    E_joint = (cfg.w_all * E_all + w_mc_raw * E_mc) / w_sum
+    np.clip(E_all, f_dtype(-1.0), f_dtype(1.0), out=E_all)
+    np.clip(E_mc, f_dtype(-1.0), f_dtype(1.0), out=E_mc)
+    E_joint = (f_dtype(cfg.w_all / w_sum) * E_all) + (f_dtype(w_mc_raw / w_sum) * E_mc)
     return E_joint, E_mc, E_all, blens.astype(np.float64), midi_is_shorter
 
 
@@ -676,6 +684,8 @@ def joint_corr_details(
     stretched_cache: Optional[Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray, np.ndarray]]] = None,
     need_all_shift: bool = True,
     circular: bool = False,
+    audio_stretch_cache: Optional[Dict[int, AudioImprovedFeatures]] = None,
+    fast_float32: bool = False,
 ) -> JointAlignmentResult:
     """Compute modulation-aware All-Lag Block-Viterbi joint, mel+con, and all-chroma peaks."""
     rate_grid = rates if rates is not None else cfg.rates
@@ -714,7 +724,7 @@ def joint_corr_details(
         # melody_contrast is recomputed at the template's 2-beat scale and slow templates don't bloat.
         stretch_audio = abs(float(rate) - 1.0) > 0.14
         if stretch_audio:
-            af_r = _get_stretched_audio(audio_feat, float(rate))
+            af_r = _get_stretched_audio(audio_feat, float(rate), audio_stretch_cache)
             a_all_r, a_mel_r, a_con_r = af_r.all_corr, af_r.melody_corr, af_r.melody_contrast
             m_all, m_mel, m_con = _get_stretched_midi(midi_feat, 1.0, stretched_cache)
             m_cache_rate_key = int(round(_canonical_midi_scale(midi_feat) * 1000))
@@ -744,6 +754,7 @@ def joint_corr_details(
             midi_fft_cache=midi_fft_cache,
             circular=use_circ_r,
             midi_cache_id=(id(midi_feat), m_cache_rate_key),
+            fast_float32=fast_float32,
         )
 
         # 1. Exact All-Lag Block-Viterbi on joint cues
@@ -1009,6 +1020,7 @@ def window_vote_and_peak_scores(
 
     for w_feat in windows:
         w_audio_cache: Dict[Tuple[int, int, int], Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        w_stretch_cache: Dict[int, AudioImprovedFeatures] = {}
         t_sims: Dict[str, float] = {}
         for name, m_feat in midi_feats.items():
             w_rates = (best_rates[name],) if (best_rates is not None and name in best_rates) else cfg.window_rates
@@ -1024,6 +1036,8 @@ def window_vote_and_peak_scores(
                 stretched_cache=st_cache,
                 need_all_shift=False,
                 circular=use_circ,
+                audio_stretch_cache=w_stretch_cache,
+                fast_float32=True,
             )
             t_sims[name] = 0.65 * (res.joint_score - pen_joint[name]) + 0.35 * (res.mel_con_score - pen_mc[name])
         w_scores = [(label, max(t_sims[n] for n in ms)) for label, ms in members.items()]
@@ -1116,6 +1130,7 @@ def _select_wide_anchor_rates_py(
     cfg: ImprovedConfig,
     pooled_fps: float = FPS / POOL,
     stretched_cache: Optional[Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray, np.ndarray]]] = None,
+    allow_grey_hybrid: bool = True,
 ) -> Tuple[float, ...]:
     """Fast 4x time-pooled wide-BPM scan (55..246 BPM) selecting focused Stage 1 anchor rates."""
     core = cfg.anchor_rates if len(cfg.anchor_rates) >= 3 else (0.92, 1.00, 1.08)
@@ -1176,6 +1191,7 @@ def _select_wide_anchor_rates_py(
                 midi_fft_cache=p2_midi_fft_cache,
                 circular=use_c,
                 midi_cache_id=(id(midi_feats[name]), -2),
+                fast_float32=True,
             )
             e_comb = 0.65 * Ej + 0.35 * Em
             if nb == 1:
@@ -1199,22 +1215,60 @@ def _select_wide_anchor_rates_py(
     best_eff_z = -1e9
     core_best_ri = -1
     core_best_z = -1e9
+    non_core_best_ri = -1
+    non_core_best_z = -1e9
     for ri, (r, tz, tex) in enumerate(rate_stats):
         is_core = 0.91 <= r <= 1.09
-        if not is_core and tex < cfg.wide_min_excess:
-            continue
-        if is_core and tex < cfg.wide_min_excess * 0.65:
-            continue
-        if is_core and tz > core_best_z:
-            core_best_z = tz
-            core_best_ri = ri
+        if is_core:
+            if tex < cfg.wide_min_excess * 0.65:
+                continue
+            if tz > core_best_z:
+                core_best_z = tz
+                core_best_ri = ri
+        else:
+            if tex >= cfg.wide_grey_min_excess and tz > non_core_best_z:
+                non_core_best_z = tz
+                non_core_best_ri = ri
+            if tex < cfg.wide_min_excess:
+                continue
         eff_z = tz + (cfg.wide_core_prior_z if is_core else 0.0)
         if eff_z > best_eff_z:
             best_eff_z = eff_z
             best_ri = ri
 
-    if best_ri < 0 or rate_stats[best_ri][1] < cfg.wide_min_trigger_z:
+    def _add_band(arr: List[float], ri: int) -> None:
+        band = []
+        if ri > 0:
+            band.append(wide_rates[ri - 1])
+        band.append(wide_rates[ri])
+        if ri + 1 < len(wide_rates):
+            band.append(wide_rates[ri + 1])
+        if len(band) < 3 and ri == 0 and len(wide_rates) >= 3:
+            band.append(wide_rates[2])
+        if len(band) < 3 and ri == len(wide_rates) - 1 and len(wide_rates) >= 3:
+            band.insert(0, wide_rates[-3])
+        for rv in band:
+            if not any(abs(x - rv) < 1e-4 for x in arr):
+                arr.append(rv)
+
+    def _maybe_hybrid() -> Tuple[float, ...]:
+        if (
+            allow_grey_hybrid
+            and non_core_best_ri >= 0
+            and non_core_best_z >= cfg.wide_grey_min_z
+            and rate_stats[non_core_best_ri][2] >= cfg.wide_grey_min_excess
+            and non_core_best_z >= core_best_z
+            and core_best_z < cfg.wide_min_trigger_z + 0.2
+            and (ta / max(rate_stats[non_core_best_ri][0], 1e-4)) >= 250.0
+        ):
+            hybrid = list(core)
+            _add_band(hybrid, non_core_best_ri)
+            hybrid.sort()
+            return tuple(hybrid)
         return core
+
+    if best_ri < 0 or rate_stats[best_ri][1] < cfg.wide_min_trigger_z:
+        return _maybe_hybrid()
 
     best_r = rate_stats[best_ri][0]
     if 0.91 <= best_r <= 1.09:
@@ -1232,18 +1286,10 @@ def _select_wide_anchor_rates_py(
             and rate_stats[best_ri + 1][1] >= cfg.wide_min_trigger_z
         ):
             return (wide_rates[best_ri - 1], wide_rates[best_ri], wide_rates[best_ri + 1])
-        return core
+        return _maybe_hybrid()
 
-    picked = []
-    if best_ri > 0:
-        picked.append(wide_rates[best_ri - 1])
-    picked.append(best_r)
-    if best_ri + 1 < len(wide_rates):
-        picked.append(wide_rates[best_ri + 1])
-    if len(picked) < 3 and best_ri == 0 and len(wide_rates) >= 3:
-        picked.append(wide_rates[2])
-    if len(picked) < 3 and best_ri == len(wide_rates) - 1 and len(wide_rates) >= 3:
-        picked.insert(0, wide_rates[-3])
+    picked: List[float] = []
+    _add_band(picked, best_ri)
 
     if (
         core_best_ri >= 0
@@ -1470,11 +1516,14 @@ def rank_query_improved(
 
     circ_thresh = int(round(cfg.circular_max_sec * pooled_fps))
 
+    audio_stretch_cache: Dict[int, AudioImprovedFeatures] = {}
+
     def _run_stage1_pass(active_rates: Sequence[float]) -> bool:
+        has_unit = any(abs(r - 1.0) < 0.02 for r in active_rates) if active_rates else True
         max_r = max(active_rates) if active_rates else 1.0
         circ = cfg.circular_max_sec > 0.0 and (
             audio_feat.all_corr.shape[1] <= circ_thresh
-            or (max_r > 1.15 and (audio_feat.all_corr.shape[1] / max_r) < circ_thresh * 2)
+            or ((not has_unit) and max_r > 1.15 and (audio_feat.all_corr.shape[1] / max_r) < circ_thresh * 2)
         )
         for name, m_feat in midi_feats.items():
             res = joint_corr_details(
@@ -1487,6 +1536,8 @@ def rank_query_improved(
                 midi_fft_cache=midi_fft_cache,
                 stretched_cache=stretched_cache,
                 circular=circ,
+                audio_stretch_cache=audio_stretch_cache,
+                fast_float32=True,
             )
             t_details[name] = res
             t_joint[name] = res.joint_score - pen_joint[name]
@@ -1504,6 +1555,7 @@ def rank_query_improved(
             cfg,
             pooled_fps=pooled_fps,
             stretched_cache=stretched_cache,
+            allow_grey_hybrid=not use_circular,
         )
         same_as_core = len(picked_rates) == len(core_anchors) and all(
             abs(a - b) < 1e-4 for a, b in zip(picked_rates, core_anchors)
@@ -1545,6 +1597,8 @@ def rank_query_improved(
                 midi_fft_cache=midi_fft_cache,
                 stretched_cache=stretched_cache,
                 circular=use_circular,
+                audio_stretch_cache=audio_stretch_cache,
+                fast_float32=True,
             )
             best_mc = max(cur.mel_con_score, ref.mel_con_score)
             if ref.joint_score > cur.joint_score:

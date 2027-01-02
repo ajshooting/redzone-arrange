@@ -61,18 +61,101 @@ def _get_numba_subseq_dtw():
 
         @njit(cache=False)
         def _subseq_dtw_rolling(cost: np.ndarray) -> float:
+            """Exact 2-pass branchless rolling subsequence DTW on BLAS-computed cosine cost."""
             n, m = cost.shape
             if n == 0 or m == 0:
                 return np.inf
+
+            # Pass 1 (for long targets): exact branchless DP without step arrays to locate best_j.
+            if m > 2 * n + 64:
+                d_p2 = np.full(m, np.inf, dtype=np.float64)
+                d_p1 = np.empty(m, dtype=np.float64)
+                d_c = np.empty(m, dtype=np.float64)
+                for j in range(m):
+                    c = cost[0, j]
+                    d_p1[j] = 0.0 if c < 0.0 else (2.0 if c > 2.0 else c)
+                for i in range(1, n):
+                    d_c[0] = np.inf
+                    if i >= 2:
+                        if m > 1:
+                            c1 = cost[i, 1]
+                            c1 = 0.0 if c1 < 0.0 else (2.0 if c1 > 2.0 else c1)
+                            d_c[1] = min(d_p1[0], d_p2[0] + 0.1) + c1
+                        for j in range(2, m):
+                            c = cost[i, j]
+                            c = 0.0 if c < 0.0 else (2.0 if c > 2.0 else c)
+                            v = min(d_p1[j - 1], min(d_p1[j - 2], d_p2[j - 1]) + 0.1)
+                            d_c[j] = v + c
+                    else:
+                        if m > 1:
+                            c1 = cost[i, 1]
+                            c1 = 0.0 if c1 < 0.0 else (2.0 if c1 > 2.0 else c1)
+                            d_c[1] = d_p1[0] + c1
+                        for j in range(2, m):
+                            c = cost[i, j]
+                            c = 0.0 if c < 0.0 else (2.0 if c > 2.0 else c)
+                            d_c[j] = min(d_p1[j - 1], d_p1[j - 2] + 0.1) + c
+                    d_p2, d_p1, d_c = d_p1, d_c, d_p2
+                best_end = np.inf
+                best_j = 0
+                for j in range(m):
+                    if d_p1[j] < best_end:
+                        best_end = d_p1[j]
+                        best_j = j
+                if not np.isfinite(best_end):
+                    return np.inf
+                j_start = best_j - 2 * n
+                if j_start < 0:
+                    j_start = 0
+                sub_m = best_j - j_start + 1
+                # Pass 2: exact step-tracking strictly on [j_start .. best_j]
+                s_p2 = np.full(sub_m, np.inf, dtype=np.float64)
+                p_p2 = np.zeros(sub_m, dtype=np.int32)
+                s_p1 = np.empty(sub_m, dtype=np.float64)
+                p_p1 = np.ones(sub_m, dtype=np.int32)
+                s_c = np.empty(sub_m, dtype=np.float64)
+                p_c = np.empty(sub_m, dtype=np.int32)
+                for sj in range(sub_m):
+                    c = cost[0, j_start + sj]
+                    s_p1[sj] = 0.0 if c < 0.0 else (2.0 if c > 2.0 else c)
+                for i in range(1, n):
+                    s_c[0] = np.inf
+                    p_c[0] = 1
+                    has_p2 = i >= 2
+                    for sj in range(1, sub_m):
+                        best = s_p1[sj - 1]
+                        blen = p_p1[sj - 1] + 1
+                        if sj >= 2:
+                            v = s_p1[sj - 2] + 0.1
+                            if v < best:
+                                best = v
+                                blen = p_p1[sj - 2] + 1
+                        if has_p2:
+                            v = s_p2[sj - 1] + 0.1
+                            if v < best:
+                                best = v
+                                blen = p_p2[sj - 1] + 1
+                        c = cost[i, j_start + sj]
+                        c = 0.0 if c < 0.0 else (2.0 if c > 2.0 else c)
+                        s_c[sj] = best + c
+                        p_c[sj] = blen
+                    s_p2, s_p1, s_c = s_p1, s_c, s_p2
+                    p_p2, p_p1, p_c = p_p1, p_c, p_p2
+                val = s_p1[sub_m - 1]
+                if not np.isfinite(val):
+                    return np.inf
+                return val / max(p_p1[sub_m - 1], 1)
+
+            # Direct single-pass step-tracking for short targets
             d_prev2 = np.full(m, np.inf, dtype=np.float64)
             p_prev2 = np.zeros(m, dtype=np.int32)
             d_prev1 = np.empty(m, dtype=np.float64)
-            p_prev1 = np.empty(m, dtype=np.int32)
+            p_prev1 = np.ones(m, dtype=np.int32)
             d_cur = np.empty(m, dtype=np.float64)
             p_cur = np.empty(m, dtype=np.int32)
             for j in range(m):
-                d_prev1[j] = cost[0, j]
-                p_prev1[j] = 1
+                c = cost[0, j]
+                d_prev1[j] = 0.0 if c < 0.0 else (2.0 if c > 2.0 else c)
             for i in range(1, n):
                 d_cur[0] = np.inf
                 p_cur[0] = 1
@@ -90,7 +173,9 @@ def _get_numba_subseq_dtw():
                         if v < best:
                             best = v
                             blen = p_prev2[j - 1] + 1
-                    d_cur[j] = best + cost[i, j]
+                    c = cost[i, j]
+                    c = 0.0 if c < 0.0 else (2.0 if c > 2.0 else c)
+                    d_cur[j] = best + c
                     p_cur[j] = blen
                 d_prev2, d_prev1, d_cur = d_prev1, d_cur, d_prev2
                 p_prev2, p_prev1, p_cur = p_prev1, p_cur, p_prev2
@@ -159,13 +244,13 @@ def subseq_dtw_score(
     x_u = np.divide(x_clean, x_norm, out=np.zeros_like(x_clean, dtype=np.float64), where=x_norm > 1e-8)
     y_u = np.divide(y_clean, y_norm, out=np.zeros_like(y_clean, dtype=np.float64), where=y_norm > 1e-8)
 
-    cost = np.clip(1.0 - (x_u.T @ y_u), 0.0, 2.0)
-
     try:
+        cost = 1.0 - (x_u.T @ y_u)
         if cost.size >= 4000:
             fn = _get_numba_subseq_dtw()
             if fn is not None:
                 return float(fn(np.ascontiguousarray(cost, dtype=np.float64)))
+        np.clip(cost, 0.0, 2.0, out=cost)
         return _subseq_dtw_numpy(cost)
     except Exception:
         return float("inf")
